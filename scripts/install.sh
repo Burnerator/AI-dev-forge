@@ -198,9 +198,17 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   elif [[ "$hooks_dir" != /* ]]; then
     hooks_dir="$TARGET/$hooks_dir"
   fi
+  # If the effective hooks dir is already the forge's own .githooks (a reinstall
+  # after core.hooksPath=.githooks), there is nothing to migrate and suggesting
+  # forge.previousHook would chain the hook to itself. resolve() compares real
+  # paths so a symlinked or relative .githooks still matches.
+  resolve() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
+  if [[ "$(resolve "$hooks_dir")" == "$(resolve "$TARGET/.githooks")" ]]; then
+    hooks_dir=""
+  fi
   others=()
   for h in "$hooks_dir"/*; do
-    [[ -f "$h" && -x "$h" ]] || continue
+    [[ -n "$hooks_dir" && -f "$h" && -x "$h" ]] || continue
     name="$(basename "$h")"
     [[ "$name" == *.sample || "$name" == pre-push ]] && continue
     others+=("$name")
@@ -213,7 +221,7 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
     echo "  into .githooks/ before enabling it, or they will silently stop running."
   fi
   # A custom pre-push, even on its own: it must be recorded before switching.
-  if [[ -x "$hooks_dir/pre-push" && "$hooks_dir" != "$common_dir/hooks" ]]; then
+  if [[ -n "$hooks_dir" && -x "$hooks_dir/pre-push" && "$hooks_dir" != "$common_dir/hooks" ]]; then
     echo
     echo "WARNING: a custom pre-push hook is active in ${hooks_dir#"$TARGET"/}. Record it before"
     echo "  enabling core.hooksPath=.githooks, or it will stop running:"

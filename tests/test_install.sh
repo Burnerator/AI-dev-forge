@@ -59,6 +59,10 @@ git -C "$p" config core.hooksPath .husky
 printf '#!/bin/sh\nexit 0\n' > "$p/.husky/pre-push"; chmod +x "$p/.husky/pre-push"
 out="$("$install" "$p")"
 check "warns about a lone custom pre-push and how to keep it" grep -q "forge.previousHook .husky/pre-push" <<<"$out"
+p="$tmp/reinstall"; mkdir -p "$p"; git -C "$p" init -q
+"$install" "$p" >/dev/null; git -C "$p" config core.hooksPath .githooks
+out="$("$install" "$p")"
+check "reinstalling with the forge enabled warns nothing (no self-chaining)" test -z "$(grep -A3 WARNING <<<"$out")"
 p="$tmp/no-other-hooks"; mkdir -p "$p"; git -C "$p" init -q
 out="$("$install" "$p")"
 check "no warning when only sample hooks exist" test -z "$(grep WARNING <<<"$out")"

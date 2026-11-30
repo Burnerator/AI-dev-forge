@@ -9,7 +9,7 @@ A template, not an application: Markdown, JSON and a few shell scripts. There is
 
 ## Checks before finishing
 
-Run `./scripts/check.sh`. It runs `bash -n` and `shellcheck` on every shell script, parses the JSON configs, checks each skill's frontmatter (`name` equal to the folder, `description` present) and runs the installer tests in `tests/test_install.sh`. The `pre-push` hook and CI run the same script, plus `./scripts/check_secrets.sh`.
+Run `./scripts/check.sh`. It runs `bash -n` and `shellcheck` on every shell script (discovered from git: `.sh` files and files with a sh/bash shebang), parses the JSON configs, checks each skill's frontmatter (`name` equal to the folder, `description` present) and runs the installer tests in `tests/test_install.sh`. The `pre-push` hook and CI run the same script, plus `./scripts/check_secrets.sh`.
 
 ## Rules
 

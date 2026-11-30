@@ -129,7 +129,7 @@ scan_lfs_payloads() {
         # (ext-N-name) may come before the oid line, as Git LFS allows.
         { sub(/\r$/, "") } # CRLF pointers are valid for Git LFS too
         /^[0-9a-f]{40}([0-9a-f]{24})? blob [0-9]+$/ { state = 1; next }
-        state == 1 { state = ($0 ~ /^version https:\/\/(git-lfs\.github\.com|hawser\.github\.com)\/spec\/v1$/) ? 2 : 0; next }
+        state == 1 { state = ($0 ~ /^version https:\/\/(git-lfs\.github\.com\/spec\/v1|hawser\.github\.com\/spec\/v1|git-media\.io\/v\/2)$/) ? 2 : 0; next }
         state == 2 && /^oid sha256:[0-9a-f]{64}$/ { sub(/^oid sha256:/, ""); print; state = 0; next }
         state == 2 && /^ext-[0-9]+-[A-Za-z0-9_.-]+ sha256:[0-9a-f]{64}$/ { next }
         { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }' | sort -u)"
@@ -151,6 +151,7 @@ scan_lfs_payloads() {
   if [[ $missing -gt 0 ]]; then
     rm -rf "$tmpd"
     echo "pre-push: cannot inspect $missing LFS object(s) referenced by the push (not in local LFS storage); push aborted." >&2
+    echo "  Fetch the full LFS history first: git lfs fetch --all" >&2
     exit 1
   fi
   [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]] && cfg=(--config "$trusted_wt/.gitleaks.toml")
@@ -185,6 +186,14 @@ chain_existing_hooks() {
       echo "pre-push: forge.previousHook '$legacy' is not an executable file; push aborted." >&2
       exit 1
     fi
+    # Refuse a previousHook that resolves to this very hook: chaining it would
+    # recurse without end. realpath() compares the real files (symlinks and
+    # relative paths included).
+    realpath_of() { (cd "$(dirname "$1")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$1")") || printf '%s' "$1"; }
+    if [[ "$(realpath_of "$legacy")" == "$(realpath_of "${BASH_SOURCE[0]}")" ]]; then
+      echo "pre-push: forge.previousHook '$legacy' points to this hook itself; push aborted." >&2
+      exit 1
+    fi
   else
     legacy="$(git -C "$repo_root" rev-parse --git-common-dir)/hooks/pre-push"
     [[ "$legacy" != /* ]] && legacy="$repo_root/$legacy"
@@ -199,7 +208,9 @@ chain_existing_hooks() {
     # what the push destination (possibly a different pushurl) has. -1 stops at
     # the first match, so this stays cheap when LFS is in use.
     if [[ -n "$(git -C "$repo_root" log --format=%H -1 -G 'filter=lfs' "${shas[@]}" -- .gitattributes '*/.gitattributes' 2>/dev/null)" ]] \
-      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://git-lfs.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]]; then
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://git-lfs.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://hawser.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://git-media.io/v/2' "${shas[@]}" 2>/dev/null)" ]]; then
       uses_lfs=1
     fi
     for tip in "${shas[@]}"; do # attributes present at a tip, even if already on a remote

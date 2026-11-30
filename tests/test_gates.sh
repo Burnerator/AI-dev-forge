@@ -443,6 +443,11 @@ printf '#!/usr/bin/env bash\ncat > "%s"\n' "$marker" > "$p/.husky/pre-push"; chm
 git -C "$p" config forge.previousHook .husky/pre-push # recorded before switching core.hooksPath
 check "push with a custom previous hooks path" env FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "the previous custom pre-push hook ran" grep -q "refs/heads/main" "$marker"
+p="$tmp/push-selfchain"; new_project "$p"
+git -C "$p" config forge.previousHook .githooks/pre-push
+rejects "refuses a forge.previousHook that points to the forge's own hook" "points to this hook itself" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+check "nothing reached the remote (self-chain)" no_remote_ref "$p.remote.git" refs/heads/main
+
 p="$tmp/push-badprevious"; new_project "$p"
 git -C "$p" config forge.previousHook .husky/missing
 rejects "refuses a forge.previousHook that is not executable" "is not an executable file" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
@@ -544,7 +549,7 @@ p="$tmp/push-lfs-missing-payload"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 3\n' 1 > "$p/a.bin"
 git -C "$p" add -A; git -C "$p" commit -qm "pointer without a local payload"
-rejects "fails closed when an LFS payload cannot be inspected" "cannot inspect 1 LFS object" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+rejects_all "fails closed when an LFS payload cannot be inspected, and says how to fetch it" "cannot inspect 1 LFS object" "git lfs fetch --all" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
 check "nothing reached the remote" no_remote_ref "$p.remote.git" refs/heads/main
 
 if command -v git-lfs >/dev/null 2>&1; then
@@ -572,16 +577,28 @@ lfs_object() {
     ext) printf 'version https://git-lfs.github.com/spec/v1\next-0-foo sha256:%064d\noid sha256:%s\nsize %s\n' 7 "$oid" "$size" ;;
     legacy) printf 'version https://hawser.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
     crlf) printf 'version https://git-lfs.github.com/spec/v1\r\noid sha256:%s\r\nsize %s\r\n' "$oid" "$size" ;;
+    gitmedia) printf 'version https://git-media.io/v/2\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
   esac > "$p/$file"
   echo "$file filter=lfs diff=lfs merge=lfs -text" >> "$p/.gitattributes"
-  git -C "$p" add .gitattributes "$file"; git -C "$p" commit -qm "lfs $style"
+  # Raw add: a configured LFS clean filter would wrap the pointer text itself.
+  git -C "$p" -c filter.lfs.process= -c filter.lfs.clean=cat -c filter.lfs.required=false add .gitattributes "$file"
+  git -C "$p" commit -qm "lfs $style"
 }
-for style in ext legacy crlf; do
+for style in ext legacy crlf gitmedia; do
   p="$tmp/push-lfs-$style"; new_project "$p"
   lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" "$style"
   rejects "scans the payload of an LFS pointer with $style syntax" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
   check "nothing reached the remote ($style pointer)" no_remote_ref "$p.remote.git" refs/heads/main
 done
+if command -v git-lfs >/dev/null 2>&1; then
+  # Real git-lfs with a legacy git-media pointer: blocked before any upload.
+  p="$tmp/push-lfs-gitmedia-real"; new_project "$p"
+  git -C "$p" lfs install --local --skip-repo >/dev/null
+  lfs_object "$p" "media.dat" "token = \"$(fake_token)\"" gitmedia
+  rejects "real LFS: a git-media pointer's secret payload blocks the push" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+  check "real LFS: no payload reached the remote (git-media)" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
+fi
+
 p="$tmp/push-lfs-wt-ignore"; new_project "$p"
 payload="token = \"$(fake_token)\""
 lfs_object "$p" "data.txt" "$payload" canonical
