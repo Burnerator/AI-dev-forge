@@ -240,8 +240,11 @@ if [[ -e "$TARGET/.githooks/pre-push" || -L "$TARGET/.githooks/pre-push" ]] \
   echo "  pre-push gate is NOT installed there. Enabling core.hooksPath=.githooks"
   echo "  (step 3 below) would run your hook, not the forge gate: no secrets, lint"
   echo "  or test gate on push. Merge the forge's template/.githooks/pre-push into"
-  echo "  yours, or re-run with --force to replace it (record yours first:"
-  printf '  git config forge.previousHook %q).\n' ".githooks/pre-push"
+  echo "  yours, or FIRST move yours to a distinct path and record THAT, then --force:"
+  echo "    mv .githooks/pre-push .githooks/pre-push.local"
+  echo "    git config forge.previousHook .githooks/pre-push.local"
+  echo "  (recording .githooks/pre-push itself makes the new hook point at itself"
+  echo "   and abort every push)."
 fi
 
 cat <<'EOF'

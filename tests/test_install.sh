@@ -79,6 +79,13 @@ p="$tmp/custom-forge-prepush"; mkdir -p "$p/.githooks"; git -C "$p" init -q
 printf '#!/bin/sh\n# my own hook\nexit 0\n' > "$p/.githooks/pre-push"; chmod +x "$p/.githooks/pre-push"
 out="$("$install" "$p")"
 check "warns when a custom .githooks/pre-push is kept (forge gate not installed)" grep -q "pre-push gate is NOT installed" <<<"$out"
+# The advice must not recommend recording .githooks/pre-push as forge.previousHook:
+# after --force that path IS the forge hook, so it would chain to itself and abort
+# every push. It must point at a distinct path instead.
+check "advises moving the kept hook to a distinct path first" grep -q 'mv .githooks/pre-push .githooks/pre-push.local' <<<"$out"
+check "records the moved hook, not the self-referencing path" grep -q 'forge.previousHook .githooks/pre-push.local' <<<"$out"
+check "explains that recording .githooks/pre-push itself self-chains" grep -q 'point at itself' <<<"$out"
+refuses "never suggests recording the self-path .githooks/pre-push" grep -qE 'forge.previousHook .githooks/pre-push *$' <<<"$out"
 check "the kept custom .githooks/pre-push is unchanged" grep -q 'my own hook' "$p/.githooks/pre-push"
 check "the forge pre-push was not installed over it" test -z "$(grep FORGE_BOOTSTRAP "$p/.githooks/pre-push")"
 out="$("$install" --force "$p")"

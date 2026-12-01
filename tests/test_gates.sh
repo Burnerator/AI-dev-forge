@@ -267,7 +267,7 @@ rejects "refuses [extend] path in .gitleaks.toml" "uses \\[extend\\] path" secre
 printf '[extend]\nuseDefault = true\n' > "$p/.gitleaks.toml"
 check "allows [extend] useDefault alone" secrets "$p"
 i=0
-for variant in '[extend] # comment\npath = "a.toml"' '["extend"]\n"path" = "a.toml"' 'extend.path = "a.toml"' 'extend = { path = "a.toml" }' '[ extend ]\n  path="a.toml"'; do
+for variant in '[extend] # comment\npath = "a.toml"' '["extend"]\n"path" = "a.toml"' 'extend.path = "a.toml"' 'extend = { path = "a.toml" }' '[ extend ]\n  path="a.toml"' '[Extend]\npath = "a.toml"' '[extend]\nPath = "a.toml"' '[EXTEND]\nPATH = "a.toml"'; do
   i=$((i + 1))
   printf '%b\n' "$variant" > "$p/.gitleaks.toml"
   rejects "refuses extend.path written another way (#$i)" "uses \\[extend\\] path" secrets "$p"
@@ -681,6 +681,55 @@ oid="$(printf '%s' "$payload" | shasum -a 256 | cut -d' ' -f1)"
 printf '%s:github-pat:1\n%s:generic-api-key:1\n' "$oid" "$oid" > "$p/.gitleaksignore" # working tree only, not committed
 rejects "a working-tree .gitleaksignore cannot suppress an LFS payload finding" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
 
+# The payload scan must dictate its own scanner policy, never let the policy
+# SOURCE be chosen from outside. When no reviewed .gitleaks.toml is pinned, the
+# hook still passes an explicit --config (built-in rules) and strips
+# GITLEAKS_CONFIG/_TOML from the environment, so a permissive config injected
+# through that env var cannot turn the payload scan into a no-op. (A policy
+# staged AS the payload, i.e. a .gitleaks.toml payload, is a non-issue: gitleaks'
+# built-in allowlist never scans a file named .gitleaks.toml, and each payload is
+# staged alone, so it can neither suppress a sibling nor reveal itself.)
+p="$tmp/push-lfs-envcfg"; new_project "$p"
+lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" canonical
+permissive="$tmp/permissive-gitleaks.toml"; printf '[allowlist]\nregexes = ['\''.'\'']\n' > "$permissive"
+rejects "a GITLEAKS_CONFIG env override cannot disarm the LFS payload scan" "LFS payload\\(s\\) contain secrets" env GITLEAKS_CONFIG="$permissive" GITLEAKS_CONFIG_TOML="$permissive" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+check "nothing reached the remote (env config override)" no_remote_ref "$p.remote.git" refs/heads/main
+
+# A raw LFS payload is copied to a temp dir before it is scanned. If the push is
+# interrupted (Ctrl-C, a kill) while a payload is staged, that copy of the
+# sensitive content must not be left on disk. We drive the hook directly (as git
+# does) so we hold its exact PID, let a stub gitleaks block on the payload scan,
+# then TERM the hook: the inline rm never runs, so only the cleanup trap can wipe
+# the staging dir. A controlled TMPDIR lets us check nothing survives.
+p="$tmp/push-lfs-interrupt"; new_project "$p"
+lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" canonical
+ittmp="$tmp/lfs-interrupt-tmp"; mkdir -p "$ittmp"
+ready="$tmp/scan-started"; rm -f "$ready"
+stubbin="$tmp/stubbin"; mkdir -p "$stubbin"
+realgl="$(command -v gitleaks)"
+# Stub gitleaks: the LFS payload scan (gitleaks dir from a staging dir) signals
+# readiness and blocks; every other call (the commit scan) runs the real binary.
+cat > "$stubbin/gitleaks" <<STUB
+#!/usr/bin/env bash
+isdir=0; for a in "\$@"; do [[ "\$a" == dir ]] && isdir=1; done
+if [[ "\$isdir" == 1 && "\$PWD" == */prepush-lfs.* ]]; then : > "$ready"; sleep 10; exit 0; fi
+exec "$realgl" "\$@"
+STUB
+chmod +x "$stubbin/gitleaks"
+refline="$tmp/interrupt-refs"; printf 'refs/heads/main %s refs/heads/main %040d\n' "$(git -C "$p" rev-parse main)" 0 > "$refline"
+# cd + exec, so $! is the hook process itself (git prepends its exec-path, so the
+# hook is invoked directly as git would, with the stub first on PATH).
+( cd "$p" && exec env TMPDIR="$ittmp" PATH="$stubbin:$lfsbin:$PATH" FORGE_BOOTSTRAP=1 \
+  bash .githooks/pre-push origin "$p.remote.git" < "$refline" >/dev/null 2>&1 ) &
+hookpid=$!
+staged=0
+for _ in $(seq 1 150); do [[ -f "$ready" ]] && { staged=1; break; }; sleep 0.1; done
+kill -TERM "$hookpid" 2>/dev/null || true
+hookrc=0; wait "$hookpid" 2>/dev/null || hookrc=$?  # under set -e, keep the 143 from tripping the suite
+check "a payload was staged and the scan started (interrupt fixture)" test "$staged" = 1
+check "the interrupted hook exited non-zero" test "$hookrc" != 0
+check "an interrupted scan leaves no LFS payload copy on disk" test -z "$(find "$ittmp" -name 'prepush-lfs.*' -maxdepth 1 -print -quit)"
+
 p="$tmp/push-old-git"; new_project "$p"
 oldgit="$tmp/oldgit"; mkdir -p "$oldgit"; realgit="$(command -v git)"
 cat > "$oldgit/git" <<EOF
@@ -805,6 +854,11 @@ printf '[extend]\npath = "allow.toml"\n' > "$p/.gitleaks.toml"; echo 'title="a"'
 git -C "$p" add -A; git -C "$p" commit -qm "policy via extend path"
 rejects "refuses to pin a policy with [extend] path" "uses \\[extend\\] path" trust "$p" --yes HEAD
 check "the pin is untouched ([extend] path)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
+# gitleaks lowercases config keys (Viper), so trust-scanner must catch mixed-case
+# [Extend]/Path too, not just the lowercase spelling.
+printf '[Extend]\nPath = "allow.toml"\n' > "$p/.gitleaks.toml"; git -C "$p" commit -qam "mixed-case extend path"
+rejects "refuses to pin a policy with mixed-case [Extend] Path" "uses \\[extend\\] path" trust "$p" --yes HEAD
+check "the pin is untouched (mixed-case extend path)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
 for kind in absolute escaping; do
   p="$tmp/trust-bad-$kind"; new_project "$p"

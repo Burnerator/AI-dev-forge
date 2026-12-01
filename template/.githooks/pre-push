@@ -43,13 +43,22 @@ if [[ $git_major -lt 2 || ( $git_major -eq 2 && $git_minor -lt 40 ) ]]; then
 fi
 
 worktrees=()
+lfs_tmp=()  # LFS staging dirs/files, removed by the cleanup trap even on interruption
 cleanup() {
   local wt
   for wt in ${worktrees[@]+"${worktrees[@]}"}; do
     git -C "$repo_root" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
   done
+  local t
+  for t in ${lfs_tmp[@]+"${lfs_tmp[@]}"}; do rm -rf "$t" 2>/dev/null
+  done
 }
+# EXIT alone is not enough: an interrupt (Ctrl-C) or a kill while a payload is
+# staged must still wipe it. Trap INT/TERM to exit, which runs the EXIT handler,
+# so a copy of a sensitive payload is never left on disk.
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # checkout <commit>: clean detached worktree of <commit>; prints its path.
 # Called in $(...), where errexit does not apply, so every step is checked.
@@ -123,6 +132,7 @@ scan_lfs_payloads() {
   # commits, as "<blobsha> <lfsoid>" lines. Independent of filenames.
   local blobmap
   blobmap="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-blobs.XXXXXX")" || exit 1
+  lfs_tmp+=("$blobmap")
   git -C "$repo_root" rev-list --objects "${shas[@]}" | awk '{print $1}' | sort -u \
     | git -C "$repo_root" cat-file --batch-check='%(objecttype) %(objectname) %(objectsize)' \
     | awk '$1 == "blob" && $3 <= 1024 { print $2 }' \
@@ -148,6 +158,7 @@ scan_lfs_payloads() {
   # are kept. Capture to a file and fail closed if the enumeration fails.
   local enum_file
   enum_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-enum.XXXXXX")" || exit 1
+  lfs_tmp+=("$enum_file")
   if ! git -C "$repo_root" rev-list "${shas[@]}" \
       | git -C "$repo_root" diff-tree --stdin -r -z -m --root --no-renames --diff-filter=AMT >"$enum_file"; then
     rm -f "$blobmap" "$enum_file"
@@ -156,9 +167,21 @@ scan_lfs_payloads() {
   fi
   # Scanner policy and ignore file come from the pinned scanner (or defaults /
   # empty), never the working tree; computed once.
-  [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]] && cfg=(--config "$trusted_wt/.gitleaks.toml")
+  # Always pass an explicit config from OUTSIDE the payload dir, so a payload
+  # staged at .gitleaks.toml can never be auto-loaded as policy to suppress its
+  # own findings. Use the pinned policy, or defaults that extend the built-in rules.
+  local cfg_file
+  cfg_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-cfg.XXXXXX")" || exit 1
+  lfs_tmp+=("$cfg_file")
+  if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]]; then
+    cp "$trusted_wt/.gitleaks.toml" "$cfg_file"
+  else
+    printf '[extend]\nuseDefault = true\n' >"$cfg_file"
+  fi
+  cfg=(--config "$cfg_file")
   local ignore_file
   ignore_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-ign.XXXXXX")" || exit 1
+  lfs_tmp+=("$ignore_file")
   if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaksignore" ]]; then
     cp "$trusted_wt/.gitleaksignore" "$ignore_file"
   else
@@ -171,6 +194,7 @@ scan_lfs_payloads() {
   rm -f "$enum_file"
   local missing_file
   missing_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-miss.XXXXXX")" || exit 1
+  lfs_tmp+=("$missing_file")
   # Scan each distinct (payload, path) on its own, staged at EXACTLY its
   # repository path under a fresh root. gitleaks runs with that root as its
   # working directory and scans ".", so the path it reports and matches policy
@@ -186,6 +210,7 @@ scan_lfs_payloads() {
       obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
       if [[ ! -f "$obj" ]]; then printf '%s\n' "$oid" >>"$missing_file"; continue; fi
       d="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
+      lfs_tmp+=("$d")  # tracked so an interruption never leaves the payload on disk
       mkdir -p "$(dirname "$d/$path")"
       cp "$obj" "$d/$path"
       st=0

@@ -115,8 +115,17 @@ try:
 except Exception as exc:
     print(f"invalid TOML: {exc}", file=sys.stderr)
     sys.exit(3)
-ext = data.get("extend")
-sys.exit(0 if isinstance(ext, dict) and "path" in ext else 1)' "$1"
+# gitleaks loads config via Viper, which lowercases keys, so [Extend]/Path
+# is extend.path too; match that, not the case-sensitive TOML keys.
+def has_extend_path(d):
+    if not isinstance(d, dict):
+        return False
+    for k, v in d.items():
+        if k.lower() == "extend" and isinstance(v, dict):
+            if any(kk.lower() == "path" for kk in v):
+                return True
+    return False
+sys.exit(0 if has_extend_path(data) else 1)' "$1"
     return $?
   done
   return 2
