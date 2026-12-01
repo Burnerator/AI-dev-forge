@@ -593,6 +593,19 @@ if command -v git-lfs >/dev/null 2>&1; then
   check "fixture: git stores only a pointer for the nested secret file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:notes/secret.txt)
   rejects "a path-scoped rule matches an LFS payload staged under its real path" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/lfs-secret
   check "the branch did not reach the remote (path rule)" no_remote_ref "$p.remote.git" refs/heads/feat/lfs-secret
+
+  # A payload at a path containing spaces must still be scanned (the discovery
+  # must not split on whitespace). Default rules catch the token only if the
+  # payload is staged at all.
+  p="$tmp/push-lfs-spacepath"; new_project "$p"
+  git -C "$p" lfs install --local --skip-repo >/dev/null
+  (cd "$p" && git lfs track "*.txt" >/dev/null)
+  mkdir -p "$p/my dir"; printf 'token = "%s"\n' "$(fake_token)" > "$p/my dir/se cret.txt"
+  git -C "$p" add .gitattributes "my dir/se cret.txt"
+  git -C "$p" commit -qm "a secret in an LFS file at a path with spaces"
+  check "fixture: git stores only a pointer for the spaced-path file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p "HEAD:my dir/se cret.txt")
+  rejects "scans an LFS payload whose path contains spaces" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+  check "the branch did not reach the remote (spaced path)" no_remote_ref "$p.remote.git" refs/heads/main
 else
   echo "  skip LFS payload secret (git-lfs not installed)"
 fi
@@ -622,12 +635,16 @@ for style in ext legacy crlf gitmedia; do
   check "nothing reached the remote ($style pointer)" no_remote_ref "$p.remote.git" refs/heads/main
 done
 if command -v git-lfs >/dev/null 2>&1; then
-  # Real git-lfs with a legacy git-media pointer: blocked before any upload.
+  # A legacy git-media pointer inside a repo with real git-lfs installed. This
+  # checks only that the hook's PARSER accepts the legacy syntax and blocks the
+  # push before git-lfs runs; git-lfs no longer produces git-media pointers, so
+  # this is not an LFS round trip (the ext/legacy/crlf/gitmedia parser coverage
+  # above uses a git-lfs stub for the same reason).
   p="$tmp/push-lfs-gitmedia-real"; new_project "$p"
   git -C "$p" lfs install --local --skip-repo >/dev/null
   lfs_object "$p" "media.dat" "token = \"$(fake_token)\"" gitmedia
-  rejects "real LFS: a git-media pointer's secret payload blocks the push" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-  check "real LFS: no payload reached the remote (git-media)" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
+  rejects "the hook's parser blocks a git-media (legacy) pointer with real git-lfs installed" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+  check "nothing reached the remote (git-media, real git-lfs)" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
 fi
 
 p="$tmp/push-lfs-wt-ignore"; new_project "$p"

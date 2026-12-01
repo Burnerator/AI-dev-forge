@@ -192,7 +192,7 @@ fi
 # (husky, lefthook...), otherwise $GIT_COMMON_DIR/hooks.
 if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   [[ "$common_dir" != /* ]] && common_dir="$TARGET/$common_dir"
-  hooks_dir="$(git -C "$TARGET" config --get core.hooksPath || true)"
+  hooks_dir="$(git -C "$TARGET" config --path --get core.hooksPath || true)"
   if [[ -z "$hooks_dir" ]]; then
     hooks_dir="$common_dir/hooks"
   elif [[ "$hooks_dir" != /* ]]; then
@@ -225,7 +225,7 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
     echo
     echo "WARNING: a custom pre-push hook is active in ${hooks_dir#"$TARGET"/}. Record it before"
     echo "  enabling core.hooksPath=.githooks, or it will stop running:"
-    echo "  git config forge.previousHook ${hooks_dir#"$TARGET"/}/pre-push"
+    printf '  git config forge.previousHook %q\n' "${hooks_dir#"$TARGET"/}/pre-push"
   fi
 fi
 

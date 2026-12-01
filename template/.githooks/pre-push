@@ -114,21 +114,16 @@ done
 # Fails closed: a payload that is not available locally cannot be inspected.
 trusted_wt=""
 scan_lfs_payloads() {
-  local common storage oid obj tmpd missing=0 count=0 st=0 cfg=()
+  local common storage oid obj tmpd missing=0 count=0 st=0 cfg=() n=0
   common="$(git -C "$repo_root" rev-parse --git-common-dir)"
   [[ "$common" != /* ]] && common="$repo_root/$common"
   storage="$(git -C "$repo_root" config --get lfs.storage || true)"
   if [[ -z "$storage" ]]; then storage="$common/lfs"; elif [[ "$storage" != /* ]]; then storage="$common/$storage"; fi
-  # Map each pointer blob to its repository path(s). rev-list --objects prints
-  # "<blobsha> <path>"; a blob may appear at several paths. Path-scoped gitleaks
-  # rules match the staged filename, so the payload must be staged under its real
-  # path, not its bare OID.
-  local pathmap blobsha path
-  pathmap="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-paths.XXXXXX")" || exit 1
-  git -C "$repo_root" rev-list --objects "${shas[@]}" | awk 'NF == 2 { print }' >"$pathmap"
-  # blobsha -> LFS oid for the pointer blobs (those <= 1024 bytes).
-  local blob_oids
-  blob_oids="$(cut -d' ' -f1 "$pathmap" | sort -u \
+  # Identify the LFS pointer blobs (<= 1024 bytes) reachable in the pushed
+  # commits, as "<blobsha> <lfsoid>" lines. Independent of filenames.
+  local blobmap
+  blobmap="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-blobs.XXXXXX")" || exit 1
+  git -C "$repo_root" rev-list --objects "${shas[@]}" | awk '{print $1}' | sort -u \
     | git -C "$repo_root" cat-file --batch-check='%(objecttype) %(objectname) %(objectsize)' \
     | awk '$1 == "blob" && $3 <= 1024 { print $2 }' \
     | git -C "$repo_root" cat-file --batch \
@@ -140,29 +135,40 @@ scan_lfs_payloads() {
         state == 1 { state = ($0 ~ /^version https:\/\/(git-lfs\.github\.com\/spec\/v1|hawser\.github\.com\/spec\/v1|git-media\.io\/v\/2)$/) ? 2 : 0; next }
         state == 2 && /^oid sha256:[0-9a-f]{64}$/ { sub(/^oid sha256:/, ""); print cur, $0; state = 0; next }
         state == 2 && /^ext-[0-9]+-[A-Za-z0-9_.-]+ sha256:[0-9a-f]{64}$/ { next }
-        { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }')"
-  if [[ -z "$blob_oids" ]]; then rm -f "$pathmap"; return 0; fi
+        { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }' >"$blobmap"
+  if [[ ! -s "$blobmap" ]]; then rm -f "$blobmap"; return 0; fi
   if ! command -v gitleaks >/dev/null 2>&1; then
-    rm -f "$pathmap"
+    rm -f "$blobmap"
     echo "pre-push: LFS payloads must be scanned but gitleaks is not installed; push aborted." >&2
     exit 1
   fi
   tmpd="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
-  # For each (pointer blob -> oid), stage the payload under every path that blob
-  # has, so gitleaks sees the real repository paths.
-  local dest
-  while read -r blobsha oid; do
-    obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
-    if [[ ! -f "$obj" ]]; then missing=$((missing + 1)); continue; fi
-    while IFS= read -r path; do
-      [[ -n "$path" ]] || continue
-      dest="$tmpd/$path"
+  local missing_file; missing_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-miss.XXXXXX")" || exit 1
+  # Enumerate every (pointer blob, path) added or modified anywhere in the
+  # pushed history, NUL-safe so paths with spaces or tabs are kept. diff-tree
+  # prints a commit id, then for each changed file a ":<meta>" token and the
+  # path; a blob may appear at several paths, and the same path may hold
+  # different oids across commits, so stage each pair under its own numbered
+  # dir (no copy overwritten) and let gitleaks see the real repository path.
+  local tok dstsha path dest expect=0
+  while IFS= read -r -d '' tok; do
+    if [[ $expect -eq 1 ]]; then
+      expect=0; path="$tok"
+      oid="$(awk -v b="$dstsha" '$1 == b { print $2; exit }' "$blobmap")"
+      [[ -n "$oid" ]] || continue
+      obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
+      if [[ ! -f "$obj" ]]; then printf '%s\n' "$oid" >>"$missing_file"; continue; fi
+      n=$((n + 1)); dest="$tmpd/$n/$path"
       mkdir -p "$(dirname "$dest")"
       cp "$obj" "$dest"
       count=$((count + 1))
-    done < <(awk -v b="$blobsha" '$1 == b { sub(/^[^ ]* /, ""); print }' "$pathmap")
-  done <<<"$blob_oids"
-  rm -f "$pathmap"
+      continue
+    fi
+    if [[ "$tok" == :* ]]; then dstsha="$(printf '%s' "$tok" | awk '{print $4}')"; expect=1; fi
+  done < <(git -C "$repo_root" rev-list "${shas[@]}" \
+    | git -C "$repo_root" diff-tree --stdin -r -z --root --no-renames --diff-filter=AMT)
+  rm -f "$blobmap"
+  missing="$(sort -u "$missing_file" | wc -l | tr -d " ")"; rm -f "$missing_file"
   if [[ $missing -gt 0 ]]; then
     rm -rf "$tmpd"
     echo "pre-push: cannot inspect $missing LFS object(s) referenced by the push (not in local LFS storage); push aborted." >&2
