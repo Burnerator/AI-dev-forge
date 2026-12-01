@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# forge-gate: do not chain  (unique marker; chain_existing_hooks refuses a
+# forge.previousHook that carries this line, since chaining a copy of the gate
+# would run it twice / recurse. Keep this line verbatim.)
 # Blocks the push unless the commits being pushed pass the gates.
 #
 # 1) Secrets gate over all local refs PLUS every pushed ref tip and its history
@@ -120,6 +123,16 @@ checkout_failed() {
   echo "pre-push: cannot create a clean checkout of $1; no gate ran, push aborted." >&2
   exit 1
 }
+# materialize_lfs <worktree>: the gate checkout is filter-free, so LFS-tracked
+# files are left as pointer text. The quality gate runs the project's own tests,
+# which may need the real asset bytes. Replace the pointers with their payloads
+# from LOCAL LFS storage via an explicit, LFS-only git-lfs checkout — a known
+# tool, no network, no attribute-selected filters, so nothing arbitrary runs.
+# Best effort: a payload missing locally is caught by the LFS payload scan.
+materialize_lfs() {
+  command -v git-lfs >/dev/null 2>&1 || return 0
+  git -C "$1" lfs checkout >/dev/null 2>&1 || true
+}
 
 # Read what is being pushed before running any gate.
 refs=()
@@ -127,8 +140,19 @@ shas=()
 input_lines=() # kept verbatim, to hand to chained hooks
 while IFS= read -r line; do
   input_lines+=("$line")
-  read -r local_ref local_sha _remote_ref _remote_sha <<<"$line"
+  read -r local_ref local_sha remote_ref _remote_sha <<<"$line"
   [[ "$local_sha" =~ ^0+$ ]] && continue # deletion (all-zero ID, SHA-1 or SHA-256): nothing to test
+  # The forge pin ref (refs/forge/*) only keeps the reviewed scanner commit
+  # reachable locally so gc cannot prune it; it must never be published. A mirror
+  # push (git push --mirror) would otherwise carry it and republish history a
+  # later rewrite removed from the branches. Refuse to push it to the remote (a
+  # deletion, handled above, is fine).
+  if [[ "$local_ref" == refs/forge/* || "$remote_ref" == refs/forge/* ]]; then
+    echo "pre-push: refusing to push $local_ref -> ${remote_ref:-?}: the forge pin ref is local-only." >&2
+    echo "  Publishing it (e.g. git push --mirror) could republish rewritten-away history." >&2
+    echo "  Push explicit branches and tags instead." >&2
+    exit 1
+  fi
   if ! git -C "$repo_root" cat-file -e "${local_sha}^{commit}" 2>/dev/null; then
     echo "pre-push: $local_ref @ $local_sha is not a commit; refusing to push it unchecked." >&2
     exit 1
@@ -282,21 +306,15 @@ chain_existing_hooks() {
       echo "pre-push: forge.previousHook '$legacy' is not an executable file; push aborted." >&2
       exit 1
     fi
-    # Refuse a previousHook that resolves to this very hook: chaining it would
-    # recurse without end. realpath_of() fully resolves symlinks, the final file
-    # included, so a symlink alias to this hook is caught too.
-    realpath_of() {
-      local p="$1" d b hops=0
-      while [[ -L "$p" && $hops -lt 40 ]]; do
-        d="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || break
-        b="$(readlink "$p")"
-        [[ "$b" == /* ]] && p="$b" || p="$d/$b"
-        hops=$((hops + 1))
-      done
-      (cd "$(dirname "$p")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$p")") || printf '%s' "$p"
-    }
-    if [[ "$(realpath_of "$legacy")" == "$(realpath_of "${BASH_SOURCE[0]}")" ]]; then
-      echo "pre-push: forge.previousHook '$legacy' points to this hook itself; push aborted." >&2
+    # Refuse a previousHook that is itself a forge gate: the git-private active
+    # copy, the worktree .githooks/pre-push, a symlink alias to either, or any
+    # future copy. Chaining a copy of the gate would run it twice and could
+    # recurse. The gate carries a unique marker line; grep follows symlinks to
+    # the target, so an alias is caught too. Done here, before the hook runs.
+    if grep -q 'forge-gate: do not chain' "$legacy" 2>/dev/null; then
+      echo "pre-push: forge.previousHook '$legacy' is itself a forge gate; chaining it" >&2
+      echo "  would run the gate twice. Point forge.previousHook at your project's own" >&2
+      echo "  previous pre-push hook, or unset it; push aborted." >&2
       exit 1
     fi
   else
@@ -405,6 +423,7 @@ for i in "${!shas[@]}"; do
     fi
   fi
   echo "pre-push: quality gate on ${refs[$i]} @ ${sha:0:7} (clean checkout)..."
+  materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
   if ! (cd "$wt" && ./scripts/check.sh); then
     echo "pre-push: checks failed for ${refs[$i]} @ ${sha:0:7}, push aborted." >&2
     exit 1

@@ -61,7 +61,9 @@ new_project() {
   git -C "$p" config commit.gpgsign false
   "$forge/scripts/install.sh" "$p" >/dev/null
   printf '#!/usr/bin/env bash\necho "checks ok"\n' > "$p/scripts/check.sh"
-  git -C "$p" config core.hooksPath .githooks
+  # Enable the gate via the git-private hooks dir the installer wrote (Option B:
+  # survives branch switches), not the worktree .githooks.
+  git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --git-common-dir)/forge-hooks"
   git -C "$p" add -A
   git -C "$p" commit -qm "chore: install forge"
   # Explicit default branch: runners without init.defaultBranch would point the
@@ -443,20 +445,25 @@ printf '#!/usr/bin/env bash\ncat > "%s"\n' "$marker" > "$p/.husky/pre-push"; chm
 git -C "$p" config forge.previousHook .husky/pre-push # recorded before switching core.hooksPath
 check "push with a custom previous hooks path" env FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "the previous custom pre-push hook ran" grep -q "refs/heads/main" "$marker"
+# A forge.previousHook that is itself a forge gate (here the worktree copy, which
+# carries the gate's marker line) must be refused at the top, before any hook
+# runs: chaining a copy of the gate would run it twice.
 p="$tmp/push-selfchain"; new_project "$p"
-git -C "$p" config forge.previousHook .githooks/pre-push
-rejects "refuses a forge.previousHook that points to the forge's own hook" "points to this hook itself" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+git -C "$p" config forge.previousHook .githooks/pre-push # the worktree gate copy
+sc_st=0; sc_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || sc_st=$?
+check "refuses a forge.previousHook that is a forge gate copy" test "$sc_st" -ne 0
+check "names it as a forge gate" grep -q "is itself a forge gate" <<<"$sc_out"
+check "caught before running any previous hook (no double-run)" test -z "$(grep -F 'running the previous pre-push hook' <<<"$sc_out")"
 check "nothing reached the remote (self-chain)" no_remote_ref "$p.remote.git" refs/heads/main
 
 p="$tmp/push-selfchain-symlink"; new_project "$p"
-ln -s pre-push "$p/.githooks/pre-push-alias"
+ln -s pre-push "$p/.githooks/pre-push-alias" # a symlink alias to the worktree gate copy
 git -C "$p" config forge.previousHook .githooks/pre-push-alias
-sc_st=0
-sc_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || sc_st=$?
-check "refuses a forge.previousHook symlinked to the forge's own hook" test "$sc_st" -ne 0
-check "names the self-chain (symlink alias resolved)" grep -q "points to this hook itself" <<<"$sc_out"
-# The fix catches the alias at the top, before the hook is ever executed; the old
-# code only noticed it one invocation deep, after "running the previous pre-push hook".
+sc_st=0; sc_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || sc_st=$?
+check "refuses a forge.previousHook symlinked to a forge gate" test "$sc_st" -ne 0
+check "names it as a forge gate (symlink alias resolved)" grep -q "is itself a forge gate" <<<"$sc_out"
+# The marker is read through the symlink, so the alias is caught at the top,
+# before the hook is ever executed (not one invocation deep as the old code did).
 check "catches the symlink self-chain before running the hook" test -z "$(grep -F 'running the previous pre-push hook' <<<"$sc_out")"
 check "nothing reached the remote (symlink self-chain)" no_remote_ref "$p.remote.git" refs/heads/main
 
@@ -496,6 +503,24 @@ elif [[ "${FORGE_REQUIRE_LFS:-}" == 1 ]]; then
   fail "git-lfs is required here (FORGE_REQUIRE_LFS=1) but is not installed; the real LFS round trip did not run"
 else
   echo "  skip real LFS round trip (git-lfs not installed)"
+fi
+
+# The filter-free gate checkout leaves LFS files as pointers; the hook
+# re-materializes them from local storage so the quality gate (project tests)
+# sees the real bytes, not pointer text.
+if command -v git-lfs >/dev/null 2>&1; then
+  p="$tmp/push-lfs-materialize"; new_project "$p"
+  git -C "$p" lfs install --local --skip-repo >/dev/null
+  (cd "$p" && git lfs track "*.bin" >/dev/null)
+  printf 'REAL-ASSET-BYTES\n' > "$p/asset.bin"
+  # check.sh passes only when asset.bin holds the real payload, not the pointer.
+  printf '#!/usr/bin/env bash\ngrep -qx "REAL-ASSET-BYTES" asset.bin || { echo "asset.bin is still an LFS pointer" >&2; exit 1; }\necho "checks ok"\n' > "$p/scripts/check.sh"
+  git -C "$p" add -A; git -C "$p" commit -qm "lfs asset and an asset-reading check"
+  check "the quality gate sees the real LFS payload, not the pointer" env FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+elif [[ "${FORGE_REQUIRE_LFS:-}" == 1 ]]; then
+  fail "git-lfs is required here (FORGE_REQUIRE_LFS=1) but is not installed; LFS materialization did not run"
+else
+  echo "  skip LFS materialization test (git-lfs not installed)"
 fi
 
 p="$tmp/push-filter"; new_project "$p"
@@ -549,6 +574,29 @@ printf 'ACME7777777777\n' > "$p/leak.txt"
 git -C "$p" add --sparse leak.txt; git -C "$p" commit -qm "add a corp token"
 rejects "a sparse checkout still applies the pinned policy's rules" "$LEAK" git -C "$p" push origin feat/corp
 check "nothing reached the remote (sparse pinned rule)" no_remote_ref "$p.remote.git" refs/heads/feat/corp
+
+# The pin ref refs/forge/trusted-scanner is local-only; a mirror push of it could
+# republish history a rewrite removed. The hook must refuse to push it.
+p="$tmp/push-pinref"; new_project "$p"
+FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main # bootstrap; leave forge.trustedCommit unset so the pin below is fresh
+(cd "$p" && ./scripts/trust-scanner.sh --yes HEAD >/dev/null) # pins and creates refs/forge/trusted-scanner
+check "fixture: the pin ref exists locally" git -C "$p" rev-parse --verify --quiet refs/forge/trusted-scanner
+rejects "refuses to push the forge pin ref (a mirror could republish history)" "forge pin ref is local-only" git -C "$p" push origin "refs/forge/trusted-scanner:refs/forge/trusted-scanner"
+check "the pin ref did not reach the remote" no_remote_ref "$p.remote.git" refs/forge/trusted-scanner
+
+# The gate is enabled via a git-private hooks dir, so it keeps running even when
+# the checked-out branch's tree has no .githooks/ (a branch from before the forge
+# was adopted). Under the old core.hooksPath=.githooks model that branch dropped
+# the gate and pushed a secret unchecked.
+p="$tmp/push-preforge"; new_project "$p"
+bootstrap_push "$p" main # pin main (carries the scanner)
+git -C "$p" checkout -q --orphan legacy # a branch predating the forge: no forge files in its tree
+git -C "$p" rm -rfq . >/dev/null 2>&1 || true
+printf 'token = "%s"\n' "$(fake_token)" > "$p/old.txt"
+git -C "$p" add old.txt; git -C "$p" commit -qm "pre-forge commit with a secret"
+check "fixture: the pre-forge branch tree has no .githooks" test ! -e "$p/.githooks"
+rejects "the git-private gate still runs on a branch whose tree has no .githooks" "$LEAK" git -C "$p" push origin legacy
+check "the pre-forge secret never reached the remote" no_remote_ref "$p.remote.git" refs/heads/legacy
 
 p="$tmp/push-lfs-second"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"

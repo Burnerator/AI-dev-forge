@@ -38,6 +38,22 @@ refuses "check.sh placeholder fails until configured" "$p/scripts/check.sh"
 
 mkdir -p "$tmp/steps"; steps="$("$install" "$tmp/steps" | sed -n '/Next steps/,$p')"
 check "next steps: bootstrap push comes before pinning" test "$(grep -n 'FORGE_BOOTSTRAP=1' <<<"$steps" | head -1 | cut -d: -f1)" -lt "$(grep -n 'trust-scanner.sh' <<<"$steps" | head -1 | cut -d: -f1)"
+# shellcheck disable=SC2016 # matching the literal command text printed for the user, no expansion intended
+check "next steps: enable via the git-private forge-hooks dir" grep -q 'core.hooksPath "\$(git rev-parse --git-common-dir)/forge-hooks"' <<<"$steps"
+
+echo "git-private gate hook (survives branch switches)"
+p="$tmp/private-hook"; mkdir "$p"; git -C "$p" init -q
+"$install" "$p" >/dev/null
+check "installs the gate into the git-private forge-hooks dir" test -f "$p/.git/forge-hooks/pre-push"
+check "the git-private gate is executable" test -x "$p/.git/forge-hooks/pre-push"
+check "the git-private gate is the forge's own gate (bytes)" cmp -s "$forge/template/.githooks/pre-push" "$p/.git/forge-hooks/pre-push"
+check "the worktree .githooks/pre-push is kept as reviewed source" test -f "$p/.githooks/pre-push"
+# Even if the project kept its own .githooks/pre-push, the active git-private gate
+# is still the forge's own (Option B: the worktree copy never decides what runs).
+p="$tmp/private-hook-kept"; mkdir -p "$p/.githooks"; git -C "$p" init -q
+printf '#!/bin/sh\n# mine\nexit 0\n' > "$p/.githooks/pre-push"; chmod +x "$p/.githooks/pre-push"
+"$install" "$p" >/dev/null
+check "a kept worktree hook does not change the git-private gate" cmp -s "$forge/template/.githooks/pre-push" "$p/.git/forge-hooks/pre-push"
 
 echo "warns about hooks that core.hooksPath would switch off"
 p="$tmp/other-hooks"; mkdir -p "$p"; git -C "$p" init -q
@@ -66,43 +82,21 @@ out="$("$install" "$p")"
 check "warns about a custom pre-push at a path with spaces" grep -q "custom pre-push hook is active in my hooks" <<<"$out"
 check "shell-quotes the suggested command for a spaced path" grep -qF 'forge.previousHook my\ hooks/pre-push' <<<"$out"
 p="$tmp/reinstall"; mkdir -p "$p"; git -C "$p" init -q
-"$install" "$p" >/dev/null; git -C "$p" config core.hooksPath .githooks
+"$install" "$p" >/dev/null
+git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --git-common-dir)/forge-hooks"
 out="$("$install" "$p")"
-check "reinstalling with the forge enabled warns nothing (no self-chaining)" test -z "$(grep -A3 WARNING <<<"$out")"
+check "reinstalling with the forge gate enabled warns nothing (no migration)" test -z "$(grep -A3 WARNING <<<"$out")"
 p="$tmp/no-other-hooks"; mkdir -p "$p"; git -C "$p" init -q
 out="$("$install" "$p")"
 check "no warning when only sample hooks exist" test -z "$(grep WARNING <<<"$out")"
 
-# A project with its own hook at the forge's default path (.githooks/pre-push):
-# a normal install keeps it, so the forge gate is NOT installed there.
-p="$tmp/custom-forge-prepush"; mkdir -p "$p/.githooks"; git -C "$p" init -q
-printf '#!/bin/sh\n# my own hook\nexit 0\n' > "$p/.githooks/pre-push"; chmod +x "$p/.githooks/pre-push"
-out="$("$install" "$p")"
-check "warns when a custom .githooks/pre-push is kept (forge gate not installed)" grep -q "pre-push gate is NOT installed" <<<"$out"
-# The advice must not recommend recording .githooks/pre-push as forge.previousHook:
-# after --force that path IS the forge hook, so it would chain to itself and abort
-# every push. It must point at a distinct path instead.
-check "advises moving the kept hook to a distinct path first" grep -q 'mv .githooks/pre-push .githooks/pre-push.local' <<<"$out"
-check "records the moved hook, not the self-referencing path" grep -q 'forge.previousHook .githooks/pre-push.local' <<<"$out"
-check "explains that recording .githooks/pre-push itself self-chains" grep -q 'point at itself' <<<"$out"
-refuses "never suggests recording the self-path .githooks/pre-push" grep -qE 'forge.previousHook .githooks/pre-push *$' <<<"$out"
-check "the kept custom .githooks/pre-push is unchanged" grep -q 'my own hook' "$p/.githooks/pre-push"
-check "the forge pre-push was not installed over it" test -z "$(grep FORGE_BOOTSTRAP "$p/.githooks/pre-push")"
-out="$("$install" --force "$p")"
-check "--force installs the forge pre-push over the custom one" grep -q FORGE_BOOTSTRAP "$p/.githooks/pre-push"
-check "--force drops the kept-hook warning" test -z "$(grep 'pre-push gate is NOT installed' <<<"$out")"
-
-# A kept .githooks/pre-push that is byte-identical to the forge gate but not
-# executable: git skips it, so the gate silently does not run. The content check
-# says nothing (bytes match); the installer must still warn about the missing bit.
-p="$tmp/forge-prepush-noexec"; mkdir -p "$p/.githooks"; git -C "$p" init -q
-cp "$forge/template/.githooks/pre-push" "$p/.githooks/pre-push"; chmod -x "$p/.githooks/pre-push"
-out="$("$install" "$p")"
-check "warns when the kept pre-push is the forge gate but not executable" grep -q "not executable, so git" <<<"$out"
-check "does not claim the gate is uninstalled when the bytes match" test -z "$(grep 'pre-push gate is NOT installed' <<<"$out")"
-check "the non-executable kept hook is left as-is" test ! -x "$p/.githooks/pre-push"
+# Option B installs the active gate into a git-private dir, always the forge's
+# own, so a kept or non-executable worktree .githooks/pre-push no longer decides
+# what runs (the round-4/5 kept-hook and exec-bit warnings are gone with it): a
+# kept worktree hook is covered by "git-private gate hook" above.
 
 echo "idempotent"
+p="$tmp/no-other-hooks" # a git repo already installed into, above
 before="$(snapshot "$p")"
 out="$("$install" "$p")"
 after="$(snapshot "$p")"

@@ -137,6 +137,20 @@ for rel in "${rules[@]}"; do
   copy_file "$FORGE_DIR/template/$rel" "$TARGET/$rel"
 done
 
+# Install the gate as a git-private hook that survives branch switches. The
+# worktree copy (.githooks/pre-push) is the reviewed source for people to read;
+# the hook git actually runs is this private copy, which is always the forge's
+# own gate, so a branch whose tree has no .githooks/ still runs it. Re-run the
+# installer to update it after accepting a new forge version.
+if hook_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
+  [[ "$hook_common" != /* ]] && hook_common="$TARGET/$hook_common"
+  echo "Gate hook (git-private, survives branch switches):"
+  run mkdir -p "$hook_common/forge-hooks"
+  run cp "$FORGE_DIR/template/.githooks/pre-push" "$hook_common/forge-hooks/pre-push"
+  run chmod +x "$hook_common/forge-hooks/pre-push"
+  echo "  write   ${hook_common#"$TARGET"/}/forge-hooks/pre-push"
+fi
+
 echo "Skills (.agents/skills):"
 for skill_dir in "$FORGE_DIR"/skills/*/; do
   [[ -f "$skill_dir/SKILL.md" ]] || continue
@@ -198,12 +212,11 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   elif [[ "$hooks_dir" != /* ]]; then
     hooks_dir="$TARGET/$hooks_dir"
   fi
-  # If the effective hooks dir is already the forge's own .githooks (a reinstall
-  # after core.hooksPath=.githooks), there is nothing to migrate and suggesting
-  # forge.previousHook would chain the hook to itself. resolve() compares real
-  # paths so a symlinked or relative .githooks still matches.
+  # If the forge gate is already enabled (core.hooksPath already points at the
+  # git-private forge-hooks dir, a reinstall), there is nothing to migrate.
+  # resolve() compares real paths so a symlinked or relative path still matches.
   resolve() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
-  if [[ "$(resolve "$hooks_dir")" == "$(resolve "$TARGET/.githooks")" ]]; then
+  if [[ "$(resolve "$hooks_dir")" == "$(resolve "$common_dir/forge-hooks")" ]]; then
     hooks_dir=""
   fi
   others=()
@@ -215,45 +228,18 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   done
   if [[ ${#others[@]} -gt 0 ]]; then
     echo
-    echo "WARNING: enabling core.hooksPath=.githooks switches off these active hooks in"
+    echo "WARNING: enabling the forge gate (step 3) points core.hooksPath at the forge's"
+    echo "  git-private hooks dir and switches off these active hooks in"
     echo "  ${hooks_dir#"$TARGET"/}: ${others[*]}"
-    echo "  The forge's pre-push hook chains only pre-push. Copy (or symlink) the others"
-    echo "  into .githooks/ before enabling it, or they will silently stop running."
+    echo "  The forge gate chains only pre-push. Copy (or symlink) the others into the"
+    echo "  forge-hooks directory before enabling it, or they will silently stop running."
   fi
   # A custom pre-push, even on its own: it must be recorded before switching.
   if [[ -n "$hooks_dir" && -x "$hooks_dir/pre-push" && "$hooks_dir" != "$common_dir/hooks" ]]; then
     echo
     echo "WARNING: a custom pre-push hook is active in ${hooks_dir#"$TARGET"/}. Record it before"
-    echo "  enabling core.hooksPath=.githooks, or it will stop running:"
+    echo "  enabling the forge gate, or it will stop running:"
     printf '  git config forge.previousHook %q\n' "${hooks_dir#"$TARGET"/}/pre-push"
-  fi
-fi
-
-# A project that already had its own .githooks/pre-push keeps it (copy_file
-# skips existing files without --force), so the forge's pre-push gate was NOT
-# installed there. Enabling core.hooksPath=.githooks would then run that hook,
-# not the forge gate, yet the steps below say to enable it. Say so plainly.
-if [[ -e "$TARGET/.githooks/pre-push" || -L "$TARGET/.githooks/pre-push" ]]; then
-  if ! cmp -s "$FORGE_DIR/template/.githooks/pre-push" "$TARGET/.githooks/pre-push"; then
-    echo
-    echo "WARNING: .githooks/pre-push already existed and was kept, so the forge's"
-    echo "  pre-push gate is NOT installed there. Enabling core.hooksPath=.githooks"
-    echo "  (step 3 below) would run your hook, not the forge gate: no secrets, lint"
-    echo "  or test gate on push. Merge the forge's template/.githooks/pre-push into"
-    echo "  yours, or FIRST move yours to a distinct path and record THAT, then --force:"
-    echo "    mv .githooks/pre-push .githooks/pre-push.local"
-    echo "    git config forge.previousHook .githooks/pre-push.local"
-    echo "  (recording .githooks/pre-push itself makes the new hook point at itself"
-    echo "   and abort every push)."
-  elif [[ ! -x "$TARGET/.githooks/pre-push" ]]; then
-    # Byte-identical to the forge gate (so the content check above says nothing),
-    # but git runs only executable hooks: without the bit the gate silently does
-    # not run, even with core.hooksPath=.githooks enabled.
-    echo
-    echo "WARNING: .githooks/pre-push is the forge gate but is not executable, so git"
-    echo "  will skip it and no gate runs on push (step 3 below has no effect until"
-    echo "  you fix this). Make it executable:"
-    echo "    chmod +x .githooks/pre-push"
   fi
 fi
 
@@ -264,7 +250,9 @@ Done. Next steps (details in the AI-dev-forge README):
      on the existing history (needs gitleaks and a full clone).
   2. Edit AGENTS.md (PROJECT sections) and put your real lint + test
      commands in scripts/check.sh (it fails until you do).
-  3. Enable the hook: git config core.hooksPath .githooks
+  3. Enable the gate (points core.hooksPath at the git-private forge-hooks dir,
+     so it survives branch switches):
+       git config core.hooksPath "$(git rev-parse --git-common-dir)/forge-hooks"
      (had a custom hooks path before? git config forge.previousHook <old>/pre-push)
   4. Commit on a branch and push it once with bootstrap, since nothing
      reviewed exists yet: FORGE_BOOTSTRAP=1 git push -u origin <branch>
