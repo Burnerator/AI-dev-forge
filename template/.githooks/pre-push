@@ -114,7 +114,7 @@ done
 # Fails closed: a payload that is not available locally cannot be inspected.
 trusted_wt=""
 scan_lfs_payloads() {
-  local common storage oid obj tmpd missing=0 count=0 st=0 cfg=() n=0
+  local common storage oid obj st cfg=() count=0 secret=0
   common="$(git -C "$repo_root" rev-parse --git-common-dir)"
   [[ "$common" != /* ]] && common="$repo_root/$common"
   storage="$(git -C "$repo_root" config --get lfs.storage || true)"
@@ -142,58 +142,83 @@ scan_lfs_payloads() {
     echo "pre-push: LFS payloads must be scanned but gitleaks is not installed; push aborted." >&2
     exit 1
   fi
-  tmpd="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
-  local missing_file; missing_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-miss.XXXXXX")" || exit 1
-  # Enumerate every (pointer blob, path) added or modified anywhere in the
-  # pushed history, NUL-safe so paths with spaces or tabs are kept. diff-tree
-  # prints a commit id, then for each changed file a ":<meta>" token and the
-  # path; a blob may appear at several paths, and the same path may hold
-  # different oids across commits, so stage each pair under its own numbered
-  # dir (no copy overwritten) and let gitleaks see the real repository path.
-  local tok dstsha path dest expect=0
-  while IFS= read -r -d '' tok; do
+  # Enumerate every (pointer blob, path) added or modified anywhere in the pushed
+  # history, merge diffs included (-m, else a pointer introduced only when a
+  # conflict is resolved is never scanned), NUL-safe so paths with spaces or tabs
+  # are kept. Capture to a file and fail closed if the enumeration fails.
+  local enum_file
+  enum_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-enum.XXXXXX")" || exit 1
+  if ! git -C "$repo_root" rev-list "${shas[@]}" \
+      | git -C "$repo_root" diff-tree --stdin -r -z -m --root --no-renames --diff-filter=AMT >"$enum_file"; then
+    rm -f "$blobmap" "$enum_file"
+    echo "pre-push: could not enumerate LFS pointer paths; push aborted." >&2
+    exit 1
+  fi
+  # Scanner policy and ignore file come from the pinned scanner (or defaults /
+  # empty), never the working tree; computed once.
+  [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]] && cfg=(--config "$trusted_wt/.gitleaks.toml")
+  local ignore_file
+  ignore_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-ign.XXXXXX")" || exit 1
+  if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaksignore" ]]; then
+    cp "$trusted_wt/.gitleaksignore" "$ignore_file"
+  else
+    : >"$ignore_file"
+  fi
+  # Read the whole enumeration first (NUL-safe), then remove the file so nothing
+  # is held open while each payload is scanned.
+  local -a enum_toks=()
+  while IFS= read -r -d '' tok; do enum_toks+=("$tok"); done <"$enum_file"
+  rm -f "$enum_file"
+  local missing_file
+  missing_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-miss.XXXXXX")" || exit 1
+  # Scan each distinct (payload, path) on its own, staged at EXACTLY its
+  # repository path under a fresh root. gitleaks runs with that root as its
+  # working directory and scans ".", so the path it reports and matches policy
+  # against is the real repository-relative path (root-anchored path rules in a
+  # pinned .gitleaks.toml apply, not just suffix ones) with no staging prefix,
+  # and two payloads at the same path never overwrite each other.
+  local dstsha path expect=0 d
+  for tok in ${enum_toks[@]+"${enum_toks[@]}"}; do
     if [[ $expect -eq 1 ]]; then
       expect=0; path="$tok"
       oid="$(awk -v b="$dstsha" '$1 == b { print $2; exit }' "$blobmap")"
       [[ -n "$oid" ]] || continue
       obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
       if [[ ! -f "$obj" ]]; then printf '%s\n' "$oid" >>"$missing_file"; continue; fi
-      n=$((n + 1)); dest="$tmpd/$n/$path"
-      mkdir -p "$(dirname "$dest")"
-      cp "$obj" "$dest"
+      d="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
+      mkdir -p "$(dirname "$d/$path")"
+      cp "$obj" "$d/$path"
+      st=0
+      ( cd "$d" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir ${cfg[@]+"${cfg[@]}"} \
+        --no-banner --no-color --redact --exit-code 3 --ignore-gitleaks-allow \
+        --gitleaks-ignore-path "$ignore_file" . ) >/dev/null 2>&1 || st=$?
+      rm -rf "$d"
       count=$((count + 1))
+      case $st in
+        0) ;;
+        3) secret=1; break ;;
+        *)
+          rm -f "$blobmap" "$ignore_file" "$missing_file"
+          echo "pre-push: gitleaks failed on an LFS payload (exit $st); push aborted." >&2
+          exit 1 ;;
+      esac
       continue
     fi
     if [[ "$tok" == :* ]]; then dstsha="$(printf '%s' "$tok" | awk '{print $4}')"; expect=1; fi
-  done < <(git -C "$repo_root" rev-list "${shas[@]}" \
-    | git -C "$repo_root" diff-tree --stdin -r -z --root --no-renames --diff-filter=AMT)
-  rm -f "$blobmap"
-  missing="$(sort -u "$missing_file" | wc -l | tr -d " ")"; rm -f "$missing_file"
+  done
+  local missing
+  missing="$(sort -u "$missing_file" | wc -l | tr -d ' ')"
+  rm -f "$blobmap" "$ignore_file" "$missing_file"
+  if [[ "$secret" -eq 1 ]]; then
+    echo "pre-push: LFS payload(s) contain secrets (not shown); push aborted." >&2
+    exit 1
+  fi
   if [[ $missing -gt 0 ]]; then
-    rm -rf "$tmpd"
     echo "pre-push: cannot inspect $missing LFS object(s) referenced by the push (not in local LFS storage); push aborted." >&2
     echo "  Fetch the full LFS history first: git lfs fetch --all" >&2
     exit 1
   fi
-  [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]] && cfg=(--config "$trusted_wt/.gitleaks.toml")
-  # The ignore file comes from the pinned scanner, or is empty: never the
-  # developer's working tree (gitleaks' default ignore path is the current dir).
-  local ignore_file="$tmpd.ignore"
-  if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaksignore" ]]; then
-    cp "$trusted_wt/.gitleaksignore" "$ignore_file"
-  else
-    : >"$ignore_file"
-  fi
-  # --ignore-gitleaks-allow: an inline marker inside a payload never suppresses a finding.
-  env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir ${cfg[@]+"${cfg[@]}"} --no-banner --no-color \
-    --redact --exit-code 3 --ignore-gitleaks-allow --gitleaks-ignore-path "$ignore_file" \
-    "$tmpd" >/dev/null 2>&1 || st=$?
-  rm -rf "$tmpd" "$ignore_file"
-  case $st in
-    0) echo "pre-push: scanned $count LFS payload(s): no secrets." ;;
-    3) echo "pre-push: LFS payload(s) contain secrets (not shown); push aborted." >&2; exit 1 ;;
-    *) echo "pre-push: gitleaks failed on LFS payloads (exit $st); push aborted." >&2; exit 1 ;;
-  esac
+  echo "pre-push: scanned $count LFS payload(s): no secrets."
 }
 
 # If you already had a custom core.hooksPath (husky, lefthook, ...), record its

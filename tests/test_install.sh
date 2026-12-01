@@ -73,6 +73,18 @@ p="$tmp/no-other-hooks"; mkdir -p "$p"; git -C "$p" init -q
 out="$("$install" "$p")"
 check "no warning when only sample hooks exist" test -z "$(grep WARNING <<<"$out")"
 
+# A project with its own hook at the forge's default path (.githooks/pre-push):
+# a normal install keeps it, so the forge gate is NOT installed there.
+p="$tmp/custom-forge-prepush"; mkdir -p "$p/.githooks"; git -C "$p" init -q
+printf '#!/bin/sh\n# my own hook\nexit 0\n' > "$p/.githooks/pre-push"; chmod +x "$p/.githooks/pre-push"
+out="$("$install" "$p")"
+check "warns when a custom .githooks/pre-push is kept (forge gate not installed)" grep -q "pre-push gate is NOT installed" <<<"$out"
+check "the kept custom .githooks/pre-push is unchanged" grep -q 'my own hook' "$p/.githooks/pre-push"
+check "the forge pre-push was not installed over it" test -z "$(grep FORGE_BOOTSTRAP "$p/.githooks/pre-push")"
+out="$("$install" --force "$p")"
+check "--force installs the forge pre-push over the custom one" grep -q FORGE_BOOTSTRAP "$p/.githooks/pre-push"
+check "--force drops the kept-hook warning" test -z "$(grep 'pre-push gate is NOT installed' <<<"$out")"
+
 echo "idempotent"
 before="$(snapshot "$p")"
 out="$("$install" "$p")"

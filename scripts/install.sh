@@ -229,6 +229,21 @@ if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   fi
 fi
 
+# A project that already had its own .githooks/pre-push keeps it (copy_file
+# skips existing files without --force), so the forge's pre-push gate was NOT
+# installed there. Enabling core.hooksPath=.githooks would then run that hook,
+# not the forge gate, yet the steps below say to enable it. Say so plainly.
+if [[ -e "$TARGET/.githooks/pre-push" || -L "$TARGET/.githooks/pre-push" ]] \
+  && ! cmp -s "$FORGE_DIR/template/.githooks/pre-push" "$TARGET/.githooks/pre-push"; then
+  echo
+  echo "WARNING: .githooks/pre-push already existed and was kept, so the forge's"
+  echo "  pre-push gate is NOT installed there. Enabling core.hooksPath=.githooks"
+  echo "  (step 3 below) would run your hook, not the forge gate: no secrets, lint"
+  echo "  or test gate on push. Merge the forge's template/.githooks/pre-push into"
+  echo "  yours, or re-run with --force to replace it (record yours first:"
+  printf '  git config forge.previousHook %q).\n' ".githooks/pre-push"
+fi
+
 cat <<'EOF'
 
 Done. Next steps (details in the AI-dev-forge README):

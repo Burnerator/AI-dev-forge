@@ -17,6 +17,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Security
 
+- The LFS payload scan now covers pointers introduced only by a merge commit (`diff-tree -m`) and fails closed if the enumeration itself fails, and it scans each payload at its real repository-relative path (gitleaks runs from the stage root), so root-anchored path rules in a pinned policy apply, not just suffix ones. The installer warns when a project's own `.githooks/pre-push` is kept, so the forge gate is never silently inactive; the README states up front that CI does not open LFS payloads and that gitleaks matches known patterns rather than proving no secret is present.
 - Secrets gate scans merge diffs (`git log -m`), reads paths NUL-delimited, scans commits passed by the hook even when no ref points to them, fails closed if gitleaks errors or scans nothing, and rejects shallow clones.
 - `pre-push` runs the secrets gate only from an explicitly trusted scanner, never from the working copy, the pushed commits or the push destination; it fails closed when none is set. Bootstrap needs an explicit `FORGE_BOOTSTRAP=1`.
 - Secrets gate scans the contents of binary files (`--text`), distinguishes findings from operational errors, and prints only a count and commit IDs, never raw findings.

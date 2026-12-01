@@ -576,13 +576,16 @@ if command -v git-lfs >/dev/null 2>&1; then
   check "no LFS object was uploaded" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
 
   # A path-scoped policy rule must match the payload's REAL repository path, not
-  # its bare OID. The pinned scanner policy has only this one rule (no defaults),
-  # so the token is caught only when the payload is staged under notes/secret.txt.
+  # its bare OID and not a staging prefix. The rule is START-anchored
+  # (^notes/secret.txt$), so it matches only when the payload is staged at
+  # exactly that path: a scanner that stages payloads under a numbered prefix
+  # (e.g. 1/notes/secret.txt) would miss it and let the secret through. The
+  # pinned policy has only this one rule (no defaults).
   p="$tmp/push-lfs-pathrule"; new_project "$p"
   git -C "$p" lfs install --local --skip-repo >/dev/null
   (cd "$p" && git lfs track "*.txt" >/dev/null)
   printf 'title = "path-scoped"\n[[rules]]\nid = "note-token"\ndescription = "token only under notes/"\nregex = %s\npath = %s\n' \
-    "'''ghp_[0-9a-f]{36}'''" "'''notes/secret\\.txt\$'''" > "$p/.gitleaks.toml"
+    "'''ghp_[0-9a-f]{36}'''" "'''^notes/secret\\.txt\$'''" > "$p/.gitleaks.toml"
   git -C "$p" add .gitattributes .gitleaks.toml
   git -C "$p" commit -qm "path-scoped scanner policy"
   bootstrap_push "$p" main # pin this commit; its .gitleaks.toml is now the active scanner config
@@ -593,6 +596,30 @@ if command -v git-lfs >/dev/null 2>&1; then
   check "fixture: git stores only a pointer for the nested secret file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:notes/secret.txt)
   rejects "a path-scoped rule matches an LFS payload staged under its real path" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/lfs-secret
   check "the branch did not reach the remote (path rule)" no_remote_ref "$p.remote.git" refs/heads/feat/lfs-secret
+
+  # An LFS payload introduced ONLY by a merge commit (not present in either
+  # parent, e.g. added while resolving the merge) must still be scanned. A
+  # scanner that enumerates paths with plain diff-tree sees nothing for a merge
+  # commit and lets the secret through; diff-tree -m diffs the merge against each
+  # parent, so the added pointer is found.
+  p="$tmp/push-lfs-merge"; new_project "$p"
+  git -C "$p" lfs install --local --skip-repo >/dev/null
+  (cd "$p" && git lfs track "*.txt" >/dev/null)
+  git -C "$p" add .gitattributes; git -C "$p" commit -qm "track txt"
+  bootstrap_push "$p" main # default scanner rules, baseline on the remote
+  git -C "$p" switch -qc feat/a
+  echo clean-a > "$p/a.txt"; git -C "$p" add a.txt; git -C "$p" commit -qm "a side"
+  git -C "$p" switch -qc feat/b main
+  echo clean-b > "$p/b.txt"; git -C "$p" add b.txt; git -C "$p" commit -qm "b side"
+  git -C "$p" merge --no-commit --no-ff feat/a >/dev/null 2>&1 || true
+  printf 'token = "%s"\n' "$(fake_token)" > "$p/evil.txt" # new file, in neither parent
+  git -C "$p" add evil.txt
+  git -C "$p" commit -qm "merge a into b and add evil.txt"
+  check "fixture: the merge has two parents" test "$(git -C "$p" rev-list --parents -n1 HEAD | wc -w | tr -d ' ')" = 3
+  check "fixture: evil.txt is a pointer introduced only by the merge" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:evil.txt)
+  check "fixture: evil.txt is in neither parent" test -z "$(git -C "$p" ls-tree HEAD^1 evil.txt)$(git -C "$p" ls-tree HEAD^2 evil.txt)"
+  rejects "scans an LFS payload introduced only by a merge commit" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/b
+  check "the branch did not reach the remote (merge payload)" no_remote_ref "$p.remote.git" refs/heads/feat/b
 
   # A payload at a path containing spaces must still be scanned (the discovery
   # must not split on whitespace). Default rules catch the token only if the
