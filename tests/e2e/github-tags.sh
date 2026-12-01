@@ -75,15 +75,19 @@ done
 
 fails=0
 expect() { # expect <tag> <success|failure> [diagnostic]: at least one run of <tag> matches
-  local tag="$1" want="$2" pattern="${3:-}" ids id ok=0
+  local tag="$1" want="$2" pattern="${3:-}" ids id concl ok=0 log
   # Only runs created by this invocation.
   ids="$(gh run list -R "$repo" --limit 50 --json headBranch,databaseId,conclusion,createdAt \
     -q ".[]|select(.headBranch==\"$tag\" and .createdAt >= \"$started\")|\"\(.databaseId) \(.conclusion)\"")"
   while read -r id concl; do
     [[ -z "$id" ]] && continue
     if [[ "$concl" == "$want" ]]; then
-      # gh run view can hang while fetching logs: cap it (perl is on macOS and Linux).
-      if [[ -z "$pattern" ]] || perl -e 'alarm 90; exec @ARGV' gh run view "$id" -R "$repo" --log-failed 2>/dev/null | grep -qE "$pattern"; then ok=1; fi
+      if [[ -z "$pattern" ]]; then ok=1; continue; fi
+      # Capture the log first (gh run view can hang: cap it with perl's alarm),
+      # then match: a `grep -q` in the pipe could close it mid-write and, under
+      # pipefail, fail a run that actually matched.
+      log="$(perl -e 'alarm 90; exec @ARGV' gh run view "$id" -R "$repo" --log-failed 2>/dev/null)" || true
+      if grep -qE "$pattern" <<<"$log"; then ok=1; fi
     fi
   done <<<"$ids"
   if [[ $ok -eq 1 ]]; then echo "  ok   $tag: $want${pattern:+ ($pattern)}"; else echo "  FAIL $tag: expected $want${pattern:+ ($pattern)}" >&2; fails=$((fails + 1)); fi

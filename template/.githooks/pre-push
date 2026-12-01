@@ -114,40 +114,55 @@ done
 # Fails closed: a payload that is not available locally cannot be inspected.
 trusted_wt=""
 scan_lfs_payloads() {
-  local common storage oids oid obj tmpd missing=0 count=0 st=0 cfg=()
+  local common storage oid obj tmpd missing=0 count=0 st=0 cfg=()
   common="$(git -C "$repo_root" rev-parse --git-common-dir)"
   [[ "$common" != /* ]] && common="$repo_root/$common"
   storage="$(git -C "$repo_root" config --get lfs.storage || true)"
   if [[ -z "$storage" ]]; then storage="$common/lfs"; elif [[ "$storage" != /* ]]; then storage="$common/$storage"; fi
-  oids="$(git -C "$repo_root" rev-list --objects "${shas[@]}" | cut -d' ' -f1 \
+  # Map each pointer blob to its repository path(s). rev-list --objects prints
+  # "<blobsha> <path>"; a blob may appear at several paths. Path-scoped gitleaks
+  # rules match the staged filename, so the payload must be staged under its real
+  # path, not its bare OID.
+  local pathmap blobsha path
+  pathmap="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-paths.XXXXXX")" || exit 1
+  git -C "$repo_root" rev-list --objects "${shas[@]}" | awk 'NF == 2 { print }' >"$pathmap"
+  # blobsha -> LFS oid for the pointer blobs (those <= 1024 bytes).
+  local blob_oids
+  blob_oids="$(cut -d' ' -f1 "$pathmap" | sort -u \
     | git -C "$repo_root" cat-file --batch-check='%(objecttype) %(objectname) %(objectsize)' \
     | awk '$1 == "blob" && $3 <= 1024 { print $2 }' \
     | git -C "$repo_root" cat-file --batch \
     | awk '
-        # One "<id> blob <size>" header per object, then its content. A pointer
-        # starts with a version line (current or legacy URL); extension lines
-        # (ext-N-name) may come before the oid line, as Git LFS allows.
+        # "<id> blob <size>" header, then content. A pointer starts with a
+        # version line (current or legacy URL); ext-N lines may precede the oid.
         { sub(/\r$/, "") } # CRLF pointers are valid for Git LFS too
-        /^[0-9a-f]{40}([0-9a-f]{24})? blob [0-9]+$/ { state = 1; next }
+        /^[0-9a-f]{40}([0-9a-f]{24})? blob [0-9]+$/ { cur = $1; state = 1; next }
         state == 1 { state = ($0 ~ /^version https:\/\/(git-lfs\.github\.com\/spec\/v1|hawser\.github\.com\/spec\/v1|git-media\.io\/v\/2)$/) ? 2 : 0; next }
-        state == 2 && /^oid sha256:[0-9a-f]{64}$/ { sub(/^oid sha256:/, ""); print; state = 0; next }
+        state == 2 && /^oid sha256:[0-9a-f]{64}$/ { sub(/^oid sha256:/, ""); print cur, $0; state = 0; next }
         state == 2 && /^ext-[0-9]+-[A-Za-z0-9_.-]+ sha256:[0-9a-f]{64}$/ { next }
-        { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }' | sort -u)"
-  [[ -z "$oids" ]] && return 0
+        { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }')"
+  if [[ -z "$blob_oids" ]]; then rm -f "$pathmap"; return 0; fi
   if ! command -v gitleaks >/dev/null 2>&1; then
+    rm -f "$pathmap"
     echo "pre-push: LFS payloads must be scanned but gitleaks is not installed; push aborted." >&2
     exit 1
   fi
   tmpd="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
-  while IFS= read -r oid; do
+  # For each (pointer blob -> oid), stage the payload under every path that blob
+  # has, so gitleaks sees the real repository paths.
+  local dest
+  while read -r blobsha oid; do
     obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
-    if [[ -f "$obj" ]]; then
-      cp "$obj" "$tmpd/$oid"
+    if [[ ! -f "$obj" ]]; then missing=$((missing + 1)); continue; fi
+    while IFS= read -r path; do
+      [[ -n "$path" ]] || continue
+      dest="$tmpd/$path"
+      mkdir -p "$(dirname "$dest")"
+      cp "$obj" "$dest"
       count=$((count + 1))
-    else
-      missing=$((missing + 1))
-    fi
-  done <<<"$oids"
+    done < <(awk -v b="$blobsha" '$1 == b { sub(/^[^ ]* /, ""); print }' "$pathmap")
+  done <<<"$blob_oids"
+  rm -f "$pathmap"
   if [[ $missing -gt 0 ]]; then
     rm -rf "$tmpd"
     echo "pre-push: cannot inspect $missing LFS object(s) referenced by the push (not in local LFS storage); push aborted." >&2
@@ -187,9 +202,18 @@ chain_existing_hooks() {
       exit 1
     fi
     # Refuse a previousHook that resolves to this very hook: chaining it would
-    # recurse without end. realpath() compares the real files (symlinks and
-    # relative paths included).
-    realpath_of() { (cd "$(dirname "$1")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$1")") || printf '%s' "$1"; }
+    # recurse without end. realpath_of() fully resolves symlinks, the final file
+    # included, so a symlink alias to this hook is caught too.
+    realpath_of() {
+      local p="$1" d b hops=0
+      while [[ -L "$p" && $hops -lt 40 ]]; do
+        d="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || break
+        b="$(readlink "$p")"
+        [[ "$b" == /* ]] && p="$b" || p="$d/$b"
+        hops=$((hops + 1))
+      done
+      (cd "$(dirname "$p")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$p")") || printf '%s' "$p"
+    }
     if [[ "$(realpath_of "$legacy")" == "$(realpath_of "${BASH_SOURCE[0]}")" ]]; then
       echo "pre-push: forge.previousHook '$legacy' points to this hook itself; push aborted." >&2
       exit 1

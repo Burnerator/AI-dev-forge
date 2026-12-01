@@ -172,4 +172,8 @@ if [[ $yes -eq 0 ]]; then
   [[ "$answer" == "y" || "$answer" == "Y" ]] || { echo "Not changed."; exit 1; }
 fi
 git config forge.trustedCommit "$new"
-echo "forge.trustedCommit = $new"
+# Keep the pinned commit reachable so a later history rewrite + gc cannot prune
+# it (which would block every push). Recover an older hash-only pin the same way:
+#   git update-ref refs/forge/trusted-scanner <forge.trustedCommit>
+git update-ref refs/forge/trusted-scanner "$new"
+echo "forge.trustedCommit = $new (also kept at refs/forge/trusted-scanner)"

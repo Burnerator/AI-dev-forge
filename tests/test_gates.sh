@@ -448,6 +448,18 @@ git -C "$p" config forge.previousHook .githooks/pre-push
 rejects "refuses a forge.previousHook that points to the forge's own hook" "points to this hook itself" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
 check "nothing reached the remote (self-chain)" no_remote_ref "$p.remote.git" refs/heads/main
 
+p="$tmp/push-selfchain-symlink"; new_project "$p"
+ln -s pre-push "$p/.githooks/pre-push-alias"
+git -C "$p" config forge.previousHook .githooks/pre-push-alias
+sc_st=0
+sc_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || sc_st=$?
+check "refuses a forge.previousHook symlinked to the forge's own hook" test "$sc_st" -ne 0
+check "names the self-chain (symlink alias resolved)" grep -q "points to this hook itself" <<<"$sc_out"
+# The fix catches the alias at the top, before the hook is ever executed; the old
+# code only noticed it one invocation deep, after "running the previous pre-push hook".
+check "catches the symlink self-chain before running the hook" test -z "$(grep -F 'running the previous pre-push hook' <<<"$sc_out")"
+check "nothing reached the remote (symlink self-chain)" no_remote_ref "$p.remote.git" refs/heads/main
+
 p="$tmp/push-badprevious"; new_project "$p"
 git -C "$p" config forge.previousHook .husky/missing
 rejects "refuses a forge.previousHook that is not executable" "is not an executable file" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
@@ -562,6 +574,25 @@ if command -v git-lfs >/dev/null 2>&1; then
   rejects "scans LFS payloads before upload and blocks a secret inside one" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
   check "the branch did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/main
   check "no LFS object was uploaded" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
+
+  # A path-scoped policy rule must match the payload's REAL repository path, not
+  # its bare OID. The pinned scanner policy has only this one rule (no defaults),
+  # so the token is caught only when the payload is staged under notes/secret.txt.
+  p="$tmp/push-lfs-pathrule"; new_project "$p"
+  git -C "$p" lfs install --local --skip-repo >/dev/null
+  (cd "$p" && git lfs track "*.txt" >/dev/null)
+  printf 'title = "path-scoped"\n[[rules]]\nid = "note-token"\ndescription = "token only under notes/"\nregex = %s\npath = %s\n' \
+    "'''ghp_[0-9a-f]{36}'''" "'''notes/secret\\.txt\$'''" > "$p/.gitleaks.toml"
+  git -C "$p" add .gitattributes .gitleaks.toml
+  git -C "$p" commit -qm "path-scoped scanner policy"
+  bootstrap_push "$p" main # pin this commit; its .gitleaks.toml is now the active scanner config
+  git -C "$p" switch -qc feat/lfs-secret
+  mkdir -p "$p/notes"; printf 'token = "%s"\n' "$(fake_token)" > "$p/notes/secret.txt"
+  git -C "$p" add notes/secret.txt
+  git -C "$p" commit -qm "a secret in an LFS file under notes/"
+  check "fixture: git stores only a pointer for the nested secret file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:notes/secret.txt)
+  rejects "a path-scoped rule matches an LFS payload staged under its real path" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/lfs-secret
+  check "the branch did not reach the remote (path rule)" no_remote_ref "$p.remote.git" refs/heads/feat/lfs-secret
 else
   echo "  skip LFS payload secret (git-lfs not installed)"
 fi
@@ -669,6 +700,20 @@ check "shows the scanner diff before re-pinning" grep -q '+# reviewed change' <<
 check "re-pins to the new commit" test "$(git -C "$p" config forge.trustedCommit)" = "$(git -C "$p" rev-parse HEAD)"
 rejects "asks before re-pinning and keeps the pin on no" "Not changed" trust_no "$p" "$first"
 check "pin unchanged after answering no" test "$(git -C "$p" config forge.trustedCommit)" = "$(git -C "$p" rev-parse HEAD)"
+
+p="$tmp/trust-ref"; new_project "$p"
+git -C "$p" commit -q --allow-empty -m "a commit to pin"
+trust "$p" --yes HEAD >/dev/null
+pinned="$(git -C "$p" rev-parse HEAD)"
+check "trust-scanner keeps the pin reachable at refs/forge/trusted-scanner" test "$(git -C "$p" rev-parse -q --verify refs/forge/trusted-scanner)" = "$pinned"
+# Simulate a history rewrite: move the branch before the pinned commit so it is
+# unreachable from any branch/tag, then expire reflogs and gc --prune. Only the
+# forge ref keeps the object alive; without it the pin would be pruned and every
+# push would then fail "pinned scanner commit ... is not in this clone".
+git -C "$p" reset --hard -q "${pinned}~1"
+git -C "$p" reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null
+git -C "$p" gc --prune=now >/dev/null 2>&1
+check "the pinned scanner commit survives gc because the forge ref holds it" git -C "$p" cat-file -e "${pinned}^{commit}"
 p="$tmp/trust-link"; new_project "$p"
 mkdir -p "$p/vendor"; git -C "$p" mv scripts/check_secrets.sh vendor/check_secrets.sh
 ln -s ../vendor/check_secrets.sh "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "scanner behind a link"
