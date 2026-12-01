@@ -65,7 +65,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS only on the default branch. GitHub's hosted macOS runners queue and get
+        # cancelled under capacity limits, which spammed PR runs with failures/cancellations.
+        # PRs and feature-branch pushes run ubuntu (+ the secrets job); macOS coverage runs
+        # on push to main.
+        os: ${{ github.ref == 'refs/heads/main' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
