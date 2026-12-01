@@ -63,26 +63,51 @@ trap 'exit 143' TERM
 # checkout <commit>: clean detached worktree of <commit>; prints its path.
 # Called in $(...), where errexit does not apply, so every step is checked.
 empty_tree="$(git -C "$repo_root" hash-object -t tree /dev/null)"
+# A committed .gitattributes is neutralized by --attr-source below, but a
+# repository-local .git/info/attributes is always read and can select a
+# smudge/process filter that runs arbitrary code during checkout, before any
+# verification. A filter only runs when its driver is configured, so disable
+# every configured filter driver (any scope) for the checkout; an attribute that
+# names an unconfigured driver is already a no-op. Computed once.
+filter_off=()
+while IFS= read -r _drv; do
+  [[ -n "$_drv" ]] || continue
+  filter_off+=(-c "filter.$_drv.smudge=cat" -c "filter.$_drv.clean=cat" \
+    -c "filter.$_drv.process=" -c "filter.$_drv.required=false")
+done < <(git -C "$repo_root" config --name-only --get-regexp '^filter\..*\.(smudge|clean|process|required)$' 2>/dev/null \
+  | sed -E 's/^filter\.(.*)\.(smudge|clean|process|required)$/\1/' | sort -u || true)
 checkout() {
   local wt
   wt="$(mktemp -d "${TMPDIR:-/tmp}/prepush.XXXXXX")" || return 1
   # Raw bytes only: hooks off (no post-checkout running pushed code before the
-  # gates), and attributes read from the empty tree with no attributes file,
-  # so no committed .gitattributes can select a smudge/process filter or eol
-  # conversion that changes what runs. Needs git >= 2.40 (--attr-source).
+  # gates); attributes read from the empty tree with no attributes file and every
+  # configured filter driver disabled, so neither a committed .gitattributes nor
+  # .git/info/attributes can run a smudge/process filter or an eol conversion;
+  # and sparse-checkout forced off, so the checkout is the whole tree (a sparse
+  # clone can otherwise omit the pinned .gitleaks.toml and silently drop its
+  # rules). Needs git >= 2.40 (--attr-source).
   if ! git -C "$repo_root" -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
-    --attr-source="$empty_tree" worktree add --quiet --detach "$wt" "$1" >&2; then
+    -c core.sparseCheckout=false -c core.sparseCheckoutCone=false \
+    ${filter_off[@]+"${filter_off[@]}"} --attr-source="$empty_tree" \
+    worktree add --quiet --detach "$wt" "$1" >&2; then
     rm -rf "$wt"
     return 1
   fi
   printf '%s\n' "$wt"
 }
 # verify_raw <worktree> <commit>: the scanner and policy files in the checkout
-# (links followed) must be byte-identical to the committed blobs.
+# (links followed) must be byte-identical to the committed blobs. A policy file
+# present in the pinned commit but missing from the checkout fails closed: a
+# partial (e.g. sparse) checkout must never silently drop the reviewed policy and
+# fall back to built-in rules.
 verify_raw() {
   local wt="$1" commit="$2" f real rel want have
   for f in scripts/check_secrets.sh .gitleaks.toml .gitleaksignore; do
-    [[ -e "$wt/$f" ]] || continue
+    if [[ ! -e "$wt/$f" ]]; then
+      # Absent from the checkout: fine only if the pinned commit has no such file.
+      git -C "$repo_root" cat-file -e "$commit:$f" 2>/dev/null && return 1
+      continue
+    fi
     real="$(realpath "$wt/$f")" || return 1
     rel="${real#"$(realpath "$wt")"/}"
     [[ "$rel" == "$real" ]] && return 1 # resolves outside the checkout

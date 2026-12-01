@@ -233,18 +233,28 @@ fi
 # skips existing files without --force), so the forge's pre-push gate was NOT
 # installed there. Enabling core.hooksPath=.githooks would then run that hook,
 # not the forge gate, yet the steps below say to enable it. Say so plainly.
-if [[ -e "$TARGET/.githooks/pre-push" || -L "$TARGET/.githooks/pre-push" ]] \
-  && ! cmp -s "$FORGE_DIR/template/.githooks/pre-push" "$TARGET/.githooks/pre-push"; then
-  echo
-  echo "WARNING: .githooks/pre-push already existed and was kept, so the forge's"
-  echo "  pre-push gate is NOT installed there. Enabling core.hooksPath=.githooks"
-  echo "  (step 3 below) would run your hook, not the forge gate: no secrets, lint"
-  echo "  or test gate on push. Merge the forge's template/.githooks/pre-push into"
-  echo "  yours, or FIRST move yours to a distinct path and record THAT, then --force:"
-  echo "    mv .githooks/pre-push .githooks/pre-push.local"
-  echo "    git config forge.previousHook .githooks/pre-push.local"
-  echo "  (recording .githooks/pre-push itself makes the new hook point at itself"
-  echo "   and abort every push)."
+if [[ -e "$TARGET/.githooks/pre-push" || -L "$TARGET/.githooks/pre-push" ]]; then
+  if ! cmp -s "$FORGE_DIR/template/.githooks/pre-push" "$TARGET/.githooks/pre-push"; then
+    echo
+    echo "WARNING: .githooks/pre-push already existed and was kept, so the forge's"
+    echo "  pre-push gate is NOT installed there. Enabling core.hooksPath=.githooks"
+    echo "  (step 3 below) would run your hook, not the forge gate: no secrets, lint"
+    echo "  or test gate on push. Merge the forge's template/.githooks/pre-push into"
+    echo "  yours, or FIRST move yours to a distinct path and record THAT, then --force:"
+    echo "    mv .githooks/pre-push .githooks/pre-push.local"
+    echo "    git config forge.previousHook .githooks/pre-push.local"
+    echo "  (recording .githooks/pre-push itself makes the new hook point at itself"
+    echo "   and abort every push)."
+  elif [[ ! -x "$TARGET/.githooks/pre-push" ]]; then
+    # Byte-identical to the forge gate (so the content check above says nothing),
+    # but git runs only executable hooks: without the bit the gate silently does
+    # not run, even with core.hooksPath=.githooks enabled.
+    echo
+    echo "WARNING: .githooks/pre-push is the forge gate but is not executable, so git"
+    echo "  will skip it and no gate runs on push (step 3 below has no effect until"
+    echo "  you fix this). Make it executable:"
+    echo "    chmod +x .githooks/pre-push"
+  fi
 fi
 
 cat <<'EOF'

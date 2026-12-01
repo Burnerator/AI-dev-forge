@@ -75,9 +75,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false # check.sh is PR-controlled code
-      - name: Install shellcheck and gitleaks (macOS, current Homebrew versions on purpose, see docs/enforcement.md)
+      - name: Install shellcheck, gitleaks and git-lfs (macOS, current Homebrew versions on purpose, see docs/enforcement.md)
         if: runner.os == 'macOS'
-        run: brew install shellcheck gitleaks
+        run: brew install shellcheck gitleaks git-lfs
+      - name: Ensure git-lfs is installed (Linux)
+        if: runner.os == 'Linux'
+        run: git lfs version || (sudo apt-get update && sudo apt-get install -y git-lfs)
       - name: Install gitleaks (Linux, pinned, checksum verified)
         if: runner.os == 'Linux'
         env:
@@ -92,4 +95,6 @@ jobs:
           (cd "$d" && echo "${GITLEAKS_SHA256}  $f" | sha256sum -c - && tar -xzf "$f" gitleaks)
           sudo install -m 0755 "$d/gitleaks" /usr/local/bin/gitleaks
       - name: Quality gate
+        env:
+          FORGE_REQUIRE_LFS: "1" # fail the job if git-lfs is missing, so the real LFS round trip always runs
         run: ./scripts/check.sh

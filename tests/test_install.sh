@@ -92,6 +92,16 @@ out="$("$install" --force "$p")"
 check "--force installs the forge pre-push over the custom one" grep -q FORGE_BOOTSTRAP "$p/.githooks/pre-push"
 check "--force drops the kept-hook warning" test -z "$(grep 'pre-push gate is NOT installed' <<<"$out")"
 
+# A kept .githooks/pre-push that is byte-identical to the forge gate but not
+# executable: git skips it, so the gate silently does not run. The content check
+# says nothing (bytes match); the installer must still warn about the missing bit.
+p="$tmp/forge-prepush-noexec"; mkdir -p "$p/.githooks"; git -C "$p" init -q
+cp "$forge/template/.githooks/pre-push" "$p/.githooks/pre-push"; chmod -x "$p/.githooks/pre-push"
+out="$("$install" "$p")"
+check "warns when the kept pre-push is the forge gate but not executable" grep -q "not executable, so git" <<<"$out"
+check "does not claim the gate is uninstalled when the bytes match" test -z "$(grep 'pre-push gate is NOT installed' <<<"$out")"
+check "the non-executable kept hook is left as-is" test ! -x "$p/.githooks/pre-push"
+
 echo "idempotent"
 before="$(snapshot "$p")"
 out="$("$install" "$p")"

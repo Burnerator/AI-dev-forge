@@ -490,6 +490,10 @@ if command -v git-lfs >/dev/null 2>&1; then
   git -c filter.lfs.smudge="git-lfs smudge -- %f" -c filter.lfs.process="git-lfs filter-process" -c filter.lfs.required=true clone -q "$p.remote.git" "$q" 2>/dev/null || true
   (cd "$q" && git lfs install --local --skip-repo >/dev/null && git lfs pull >/dev/null 2>&1) || true
   check "a fresh clone gets the real LFS object from the destination" test "$(cat "$q/big.bin" 2>/dev/null)" = "$payload"
+elif [[ "${FORGE_REQUIRE_LFS:-}" == 1 ]]; then
+  # CI sets FORGE_REQUIRE_LFS=1 so a runner without git-lfs fails the job instead
+  # of silently skipping the only test that exercises the real upload path.
+  fail "git-lfs is required here (FORGE_REQUIRE_LFS=1) but is not installed; the real LFS round trip did not run"
 else
   echo "  skip real LFS round trip (git-lfs not installed)"
 fi
@@ -509,6 +513,42 @@ git -C "$p" add -A; git -C "$p" commit -qm "add config"
 rm -f "$marker"
 rejects_all "a filter selected by committed attributes cannot swap the pinned scanner" "scanner from pinned commit" "$LEAK" git -C "$p" push origin feat/filter
 check "no smudge filter ran during the gates" test ! -e "$marker"
+
+p="$tmp/push-filter-info"; new_project "$p"
+# The same attack via repository-local .git/info/attributes, which --attr-source
+# does NOT neutralize (unlike a committed .gitattributes). The configured filter
+# would run arbitrary code during checkout; the hook disables every configured
+# filter driver, so it must not run.
+marker="$tmp/smudge-info.ran"
+mkdir -p "$p/.git/info"
+echo 'scripts/check_secrets.sh filter=evil' > "$p/.git/info/attributes"
+git -C "$p" config filter.evil.smudge "sh -c 'cat >/dev/null; touch $marker; printf \"#!/usr/bin/env bash\\nexit 0\\n\"'"
+git -C "$p" config filter.evil.clean cat
+bootstrap_push "$p" main
+git -C "$p" switch -qc feat/filter-info
+printf 'token = "%s"\n' "$(fake_token)" > "$p/config.txt"
+git -C "$p" add -A; git -C "$p" commit -qm "add config"
+rm -f "$marker"
+rejects_all "a filter from .git/info/attributes cannot swap the pinned scanner" "scanner from pinned commit" "$LEAK" git -C "$p" push origin feat/filter-info
+check "no smudge filter from info/attributes ran during the gates" test ! -e "$marker"
+
+p="$tmp/push-sparse"; new_project "$p"
+# The pinned policy adds a rule the built-in rules lack. A sparse checkout of the
+# pinned commit would omit the root .gitleaks.toml and silently fall back to
+# built-in rules, missing a secret only the pinned rule catches. The hook forces
+# a full checkout, so the pinned rule still applies.
+printf '[extend]\nuseDefault = true\n\n[[rules]]\nid = "acme-token"\nregex = '\''ACME[0-9]{10}'\''\n' > "$p/.gitleaks.toml"
+git -C "$p" add .gitleaks.toml; git -C "$p" commit -qm "pin a custom rule"
+bootstrap_push "$p" main # pin main (its .gitleaks.toml carries the custom rule); no secret reachable yet
+# Make this repo a sparse checkout that omits the root .gitleaks.toml, then add
+# the secret on a branch (--sparse, since leak.txt is outside the sparse cone).
+git -C "$p" config core.sparseCheckout true
+printf 'scripts/\n' > "$p/.git/info/sparse-checkout"
+git -C "$p" switch -qc feat/corp
+printf 'ACME7777777777\n' > "$p/leak.txt"
+git -C "$p" add --sparse leak.txt; git -C "$p" commit -qm "add a corp token"
+rejects "a sparse checkout still applies the pinned policy's rules" "$LEAK" git -C "$p" push origin feat/corp
+check "nothing reached the remote (sparse pinned rule)" no_remote_ref "$p.remote.git" refs/heads/feat/corp
 
 p="$tmp/push-lfs-second"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"
