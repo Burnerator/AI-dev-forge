@@ -38,6 +38,14 @@ resolve() {
   # the walk does not end at a tracked regular file. Prints nothing (success)
   # only if the starting path does not exist at all.
   local commit="$1" start="$2" hops=0 done_path="" rest="$2" comp entry mode cand target
+  # A newline in a path would break the newline-delimited output below (callers
+  # read it line by line, and the scanner check takes the last line), letting the
+  # real target hide behind a different validated file. Git allows newlines in
+  # names, so refuse any; fail closed.
+  if [[ "$start" == *$'\n'* ]]; then
+    echo "ERROR: $start contains a newline in its path; refusing to pin." >&2
+    return 1
+  fi
   while [[ -n "$rest" ]]; do
     comp="${rest%%/*}"
     if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
@@ -68,6 +76,10 @@ resolve() {
       fi
       printf '%s\n' "$cand"
       target="$(git cat-file -p "$commit:$cand")"
+      if [[ "$target" == *$'\n'* ]]; then
+        echo "ERROR: $start links through a target containing a newline; refusing to pin." >&2
+        return 1
+      fi
       if [[ "$target" == /* ]]; then
         echo "ERROR: $start links outside the repository ($target)." >&2
         return 1
@@ -144,8 +156,12 @@ if git cat-file -e "$new:.gitleaks.toml" 2>/dev/null; then
     *) echo "Not changed: .gitleaks.toml at ${new:0:12} is not valid TOML." >&2; exit 1 ;;
   esac
 fi
-# The scanner itself must end at a tracked executable.
-scanner_final="$(resolve "$new" scripts/check_secrets.sh | tail -1)"
+# The scanner itself must end at a tracked executable. Capture resolve's output
+# and propagate its exit (a `| tail -1` would mask a failure), then take the last
+# line: resolve refuses any newline in a path, so each line is one whole path.
+scanner_resolved="$(resolve "$new" scripts/check_secrets.sh)" || {
+  echo "Not changed: cannot review scripts/check_secrets.sh at ${new:0:12}." >&2; exit 1; }
+scanner_final="${scanner_resolved##*$'\n'}"
 if [[ "$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')" != "100755" ]]; then
   echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable." >&2
   exit 1

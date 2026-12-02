@@ -1043,6 +1043,24 @@ printf '[Extend]\nPath = "allow.toml"\n' > "$p/.gitleaks.toml"; git -C "$p" comm
 rejects "refuses to pin a policy with mixed-case [Extend] Path" "uses \\[extend\\] path" trust "$p" --yes HEAD
 check "the pin is untouched (mixed-case extend path)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
+# A scanner symlink whose target contains a newline must not be pinnable: the
+# resolver's newline-delimited output and the last-line scanner check would
+# otherwise validate a different tracked file (here an innocuous "decoy") while
+# the hook executes the real, newline-named scanner. Must fail closed.
+p="$tmp/trust-newline"; new_project "$p"
+trust "$p" --yes HEAD >/dev/null; good="$(git -C "$p" config forge.trustedCommit)"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$p/decoy"; chmod +x "$p/decoy"
+tn_decoy="$(git -C "$p" hash-object -w "$p/decoy")"
+printf 'echo real\n' > "$tmp/tn-real"; tn_real="$(git -C "$p" hash-object -w "$tmp/tn-real")"
+printf 'evil\ndecoy' > "$tmp/tn-link"; tn_link="$(git -C "$p" hash-object -w "$tmp/tn-link")" # symlink target with a newline
+tn_nlpath=$'scripts/evil\ndecoy' # the real scanner, whose name contains a newline
+git -C "$p" update-index --add --cacheinfo "100755,$tn_decoy,decoy"
+git -C "$p" update-index --add --cacheinfo "100755,$tn_real,$tn_nlpath"
+git -C "$p" update-index --add --cacheinfo "120000,$tn_link,scripts/check_secrets.sh"
+git -C "$p" commit -qm "scanner symlink whose target carries a newline"
+rejects "refuses to pin a scanner whose link target contains a newline" "newline" trust "$p" --yes HEAD
+check "the pin is untouched (newline target)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
+
 for kind in absolute escaping; do
   p="$tmp/trust-bad-$kind"; new_project "$p"
   trust "$p" --yes HEAD >/dev/null

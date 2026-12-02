@@ -28,7 +28,8 @@
 # against that person (git push --no-verify skips it). CI and branch protection
 # are the controls that do not depend on the client.
 #
-# Enable once per clone: git config core.hooksPath .githooks
+# Enable once per clone (git-private path, survives branch switches):
+#   git config core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
 set -euo pipefail
 # Scan and check the objects git actually transfers, never replacement objects.
 export GIT_NO_REPLACE_OBJECTS=1
