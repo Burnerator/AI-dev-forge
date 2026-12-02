@@ -267,6 +267,24 @@ check "the block names it as a ref-name secret" grep -q "ref name" <<<"$rn_out"
 check "the hook output does not leak the token from the ref name" test -z "$(grep -F "$rn_tok" <<<"$rn_out")"
 check "nothing reached the remote (secret in ref name)" no_remote_ref "$p.remote.git" "refs/heads/$rn_tok"
 
+# CI must catch a known-format token in a pushed ref NAME too, with the SAME
+# detection the hook uses (check_secrets.sh --refs-file). A live GitHub run is
+# out of scope for this suite, so run the workflow's OWN ref-name command here
+# (extracted by its sentinel) with GITHUB_REF set, so it cannot drift from the
+# detection it reuses.
+wf="$forge/template/.github/workflows/forge-gates.yml"
+ci_refscan="$(awk '/# forge-test: ref-name scan/{f=1} f{print} f&&/check_secrets.sh --refs-file/{exit}' "$wf" | sed 's/^ *//')"
+check "the workflow's ref-name step reuses check_secrets.sh --refs-file" \
+  grep -q "check_secrets.sh --refs-file" <<<"$ci_refscan"
+run_ci_refscan() { (cd "$1" && GITHUB_REF="refs/heads/$2" RUNNER_TEMP="$tmp" bash -c "$ci_refscan"); }
+p="$tmp/ci-refname"; new_project "$p"
+ci_tok="$(fake_token)"
+rejects "CI's ref-name scan fails on a token in a branch name" \
+  "ref name .* contains a secret" run_ci_refscan "$p" "$ci_tok"
+check "CI's ref-name scan passes a clean branch name" run_ci_refscan "$p" "feature/clean"
+ci_out="$(run_ci_refscan "$p" "$ci_tok" 2>&1 || true)"
+check "CI's ref-name scan does not echo the token" test -z "$(grep -F "$ci_tok" <<<"$ci_out")"
+
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
 echo "X=1" > "$p/.env"; git -C "$p" add -f .env; git -C "$p" commit -qm "env elsewhere"
