@@ -809,9 +809,12 @@ printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$
 echo resolved > "$p/f"
 git -C "$p" add f data.bin; git -C "$p" commit -qm "merge: resolve f and add data.bin pointer"
 check "fixture: HEAD is a merge and data.bin is in neither parent" test -z "$(git -C "$p" grep -l 'git-lfs' HEAD^1 HEAD^2 -- data.bin 2>/dev/null)"
-check "fixture: no LFS attributes and no filter.lfs config" test ! -e "$p/.gitattributes" -a -z "$(git -C "$p" config --get-regexp '^filter\.lfs\.' || true)"
+check "fixture: no LFS attributes and no repo-local filter.lfs config" test ! -e "$p/.gitattributes" -a -z "$(git -C "$p" config --local --get-regexp '^filter\.lfs\.' || true)"
 : > "$lfsmark"
-check "a merge-only LFS pointer push succeeds" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+# Neutralize any global/system filter.lfs config (CI runners with git-lfs
+# installed have it): the hook's uses_lfs filter check reads all scopes, and it
+# would otherwise mask the merge-only path this test exercises.
+check "a merge-only LFS pointer push succeeds" env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "git lfs pre-push runs for a merge-only pointer with no attributes or config" grep -q "^pre-push origin" "$lfsmark"
 
 if command -v git-lfs >/dev/null 2>&1; then
