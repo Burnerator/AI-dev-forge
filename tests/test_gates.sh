@@ -63,7 +63,7 @@ new_project() {
   printf '#!/usr/bin/env bash\necho "checks ok"\n' > "$p/scripts/check.sh"
   # Enable the gate via the git-private hooks dir the installer wrote (Option B:
   # survives branch switches), not the worktree .githooks.
-  git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --git-common-dir)/forge-hooks"
+  git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
   git -C "$p" add -A
   git -C "$p" commit -qm "chore: install forge"
   # Explicit default branch: runners without init.defaultBranch would point the
@@ -126,6 +126,18 @@ git -C "$p" merge -q side2 >/dev/null 2>&1 || true
 printf 'resolved\n' > "$p/f"; printf 'SECRET=x\n' > "$p/.env" # a prohibited filename, only in the merge
 git -C "$p" add f .env; git -C "$p" commit -qm "merge side2 with a .env"
 rejects "finds a merge-only .env even when log.diffMerges disables merge diffs" "$ENV" secrets "$p"
+
+# A pure rename that moves content from outside a path-scoped rule into its scope
+# must be scanned at the new path. Rename detection would show only rename
+# headers (no added lines there) and miss it; --no-renames scans it as an add.
+# WIDGET-... is matched only by the pinned path rule, never the built-in rules.
+p="$tmp/rename-into-scope"; new_project "$p"
+printf '[extend]\nuseDefault = true\n\n[[rules]]\nid = "scoped-widget"\nregex = '\''WIDGET-[0-9]{10}'\''\npath = '\''^secrets/'\''\n' > "$p/.gitleaks.toml"
+git -C "$p" add .gitleaks.toml; git -C "$p" commit -qm "pin a path-scoped rule"
+mkdir -p "$p/elsewhere"; printf 'WIDGET-0123456789\n' > "$p/elsewhere/w.txt"
+git -C "$p" add elsewhere/w.txt; git -C "$p" commit -qm "widget outside the scoped path"
+mkdir -p "$p/secrets"; git -C "$p" mv elsewhere/w.txt secrets/w.txt; git -C "$p" commit -qm "rename it into the scoped path"
+rejects "a rename moving content into a path-scoped rule's scope is scanned there" "$LEAK" secrets "$p"
 
 p="$tmp/envroot"; new_project "$p"
 echo "X=1" > "$p/.env.local"; git -C "$p" add -f .env.local; git -C "$p" commit -qm env
@@ -619,6 +631,21 @@ git -C "$p" add old.txt; git -C "$p" commit -qm "pre-forge commit with a secret"
 check "fixture: the pre-forge branch tree has no .githooks" test ! -e "$p/.githooks"
 rejects "the git-private gate still runs on a branch whose tree has no .githooks" "$LEAK" git -C "$p" push origin legacy
 check "the pre-forge secret never reached the remote" no_remote_ref "$p.remote.git" refs/heads/legacy
+
+# core.hooksPath is resolved relative to the worktree running the hook. A linked
+# worktree's .git is a FILE, so a relative .git/forge-hooks would not resolve
+# there and the gate would be skipped; the absolute path the installer documents
+# resolves the same from any worktree. Push a violating commit from a linked
+# worktree and the gate must still block it.
+p="$tmp/push-linked-wt"; new_project "$p"
+wt="$tmp/push-linked-wt-linked"
+git -C "$p" worktree add -q "$wt" -b wt-branch >/dev/null 2>&1
+check "fixture: the linked worktree's .git is a file, not a directory" test -f "$wt/.git"
+printf 'token = "%s"\n' "$(fake_token)" > "$wt/leak.txt"
+git -C "$wt" add leak.txt; git -C "$wt" commit -qm "secret from a linked worktree"
+rejects "the git-private gate runs from a linked worktree (absolute core.hooksPath)" "$LEAK" env FORGE_BOOTSTRAP=1 git -C "$wt" push origin wt-branch
+check "nothing reached the remote (linked worktree)" no_remote_ref "$p.remote.git" refs/heads/wt-branch
+git -C "$p" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
 
 p="$tmp/push-lfs-second"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"

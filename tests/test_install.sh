@@ -39,7 +39,7 @@ refuses "check.sh placeholder fails until configured" "$p/scripts/check.sh"
 mkdir -p "$tmp/steps"; steps="$("$install" "$tmp/steps" | sed -n '/Next steps/,$p')"
 check "next steps: bootstrap push comes before pinning" test "$(grep -n 'FORGE_BOOTSTRAP=1' <<<"$steps" | head -1 | cut -d: -f1)" -lt "$(grep -n 'trust-scanner.sh' <<<"$steps" | head -1 | cut -d: -f1)"
 # shellcheck disable=SC2016 # matching the literal command text printed for the user, no expansion intended
-check "next steps: enable via the git-private forge-hooks dir" grep -q 'core.hooksPath "\$(git rev-parse --git-common-dir)/forge-hooks"' <<<"$steps"
+check "next steps: enable via the git-private forge-hooks dir (absolute path)" grep -q 'core.hooksPath "\$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"' <<<"$steps"
 
 echo "git-private gate hook (survives branch switches)"
 p="$tmp/private-hook"; mkdir "$p"; git -C "$p" init -q
@@ -112,7 +112,7 @@ check "warns about a custom pre-push at a path with spaces" grep -q "custom pre-
 check "shell-quotes the suggested command for a spaced path" grep -qF 'forge.previousHook my\ hooks/pre-push' <<<"$out"
 p="$tmp/reinstall"; mkdir -p "$p"; git -C "$p" init -q
 "$install" "$p" >/dev/null
-git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --git-common-dir)/forge-hooks"
+git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
 out="$("$install" "$p")"
 check "reinstalling with the forge gate enabled warns nothing (no migration)" test -z "$(grep -A3 WARNING <<<"$out")"
 p="$tmp/no-other-hooks"; mkdir -p "$p"; git -C "$p" init -q

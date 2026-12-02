@@ -179,7 +179,10 @@ fi
 # Built without stray spaces: gitleaks splits this string, and an empty word
 # becomes an empty pathspec that makes git log scan nothing.
 # --no-textconv/--no-ext-diff: scan the stored bytes, never a diff driver's view.
-log_words=(${scope[@]+"${scope[@]}"} --root --diff-merges=separate --text --no-textconv --no-ext-diff ${revs[@]+"${revs[@]}"})
+# --no-renames: a rename is scanned as a delete plus an add, so content moved
+# into a path a rule is scoped to (gitleaks path rules) is scanned at the new
+# path; rename detection would show only rename headers, no added lines there.
+log_words=(${scope[@]+"${scope[@]}"} --root --diff-merges=separate --no-renames --text --no-textconv --no-ext-diff ${revs[@]+"${revs[@]}"})
 log_opts="${log_words[*]}"
 report="$(mktemp)"
 trap 'rm -f "$paths_file" "$report"' EXIT

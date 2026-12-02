@@ -308,7 +308,7 @@ Done. Next steps (details in the AI-dev-forge README):
      commands in scripts/check.sh (it fails until you do).
   3. Enable the gate (points core.hooksPath at the git-private forge-hooks dir,
      so it survives branch switches):
-       git config core.hooksPath "$(git rev-parse --git-common-dir)/forge-hooks"
+       git config core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
      (had a custom hooks path before? git config forge.previousHook <old>/pre-push)
   4. Commit on a branch and push it once with bootstrap, since nothing
      reviewed exists yet: FORGE_BOOTSTRAP=1 git push -u origin <branch>
