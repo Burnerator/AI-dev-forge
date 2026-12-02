@@ -199,23 +199,6 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 
-# File PATHS/names reach the remote inside tree objects, and the content scan
-# below (gitleaks over patches) never sees the name of an empty file, so a
-# known-format token placed only in a file name would otherwise slip through.
-# Scan the enumerated paths (NUL-delimited above) with the same rules; fail
-# closed on any gitleaks error.
-pathname_status=0
-tr '\0' '\n' <"$paths_file" \
-  | gitleaks stdin ${gl_config[@]+"${gl_config[@]}"} --redact --no-banner --no-color --exit-code 3 \
-    --ignore-gitleaks-allow >/dev/null 2>&1 || pathname_status=$?
-if [[ $pathname_status -eq 3 ]]; then
-  echo "ERROR: a file path/name in history contains a secret (not shown)." >&2
-  echo "Fix: revoke the key at the provider first, then rename or remove the file in history." >&2
-  fail=1
-elif [[ $pathname_status -ne 0 ]]; then
-  echo "ERROR: gitleaks failed scanning file paths (exit $pathname_status); the scan cannot be trusted." >&2
-  fail=1
-fi
 # --diff-merges=separate: include merge diffs (default gitleaks log options skip
 # them) in the per-parent format, explicitly, so a local log.diffMerges setting
 # (e.g. off) cannot silently drop merge-resolution content from the scan; -m
@@ -261,26 +244,31 @@ elif [[ $gl_status -eq 3 ]]; then
   fail=1
 fi
 
-echo "==> commit objects (message, author/committer and all headers, raw)"
-# gitleaks reads patches, not commit metadata. Scan the RAW commit object of every
-# commit in scope: that covers the message, the author/committer display names AND
-# any extra headers (encoding, gpgsig, mergetag, custom), all of which transfer to
-# the remote and none of which a patch scan sees. Feeding the whole cat-file
-# stream (its framing lines included) is safe: gitleaks scans it linearly, so a
-# commit body cannot hide a token by mimicking framing. pipefail makes a failed
-# rev-list or cat-file surface here, so the scan fails closed on any error.
-msg_status=0
-git rev-list ${scope[@]+"${scope[@]}"} ${revs[@]+"${revs[@]}"} \
+echo "==> git objects (commits and trees: messages, identities, headers and every file/dir name, raw)"
+# gitleaks reads blob patches, not object metadata, and never the tree entries
+# that carry every file AND directory name to the remote. Scan every reachable
+# non-blob object raw (--filter=blob:none leaves commits and trees; blobs are the
+# file contents, scanned above). Commit objects carry the message, the
+# author/committer display names and any extra header (encoding, gpgsig, mergetag,
+# a custom header); tree objects carry every entry name, including directories and
+# empty subtrees that `git log --name-only` omits (e.g. a token as the name of an
+# empty subtree built with git mktree). Feeding the whole cat-file stream (framing
+# lines included) is safe: gitleaks scans it linearly, so an object body cannot
+# hide a token by mimicking framing. pipefail surfaces a failed rev-list or
+# cat-file as a scan failure, so this fails closed on any error.
+obj_status=0
+git rev-list --objects --filter=blob:none ${scope[@]+"${scope[@]}"} ${revs[@]+"${revs[@]}"} \
+  | awk '{print $1}' \
   | git cat-file --batch \
   | gitleaks stdin ${gl_config[@]+"${gl_config[@]}"} --redact --no-banner --no-color --exit-code 3 --ignore-gitleaks-allow \
-    --report-format json --report-path "$report" >/dev/null 2>&1 || msg_status=$?
-if [[ $msg_status -eq 3 ]]; then
-  echo "ERROR: a commit object (message, author/committer name or a header) contains $(grep -c '"RuleID"' "$report" || true) secret(s) (not shown)." >&2
-  echo "Inspect locally: git rev-list --all | git cat-file --batch | gitleaks stdin -v" >&2
-  echo "Fix: revoke the key at the provider first, then rewrite the offending commit." >&2
+    --report-format json --report-path "$report" >/dev/null 2>&1 || obj_status=$?
+if [[ $obj_status -eq 3 ]]; then
+  echo "ERROR: a git object (commit message/identity/header, or a file or directory name) contains $(grep -c '"RuleID"' "$report" || true) secret(s) (not shown)." >&2
+  echo "Inspect locally: git rev-list --objects --filter=blob:none --all | awk '{print \$1}' | git cat-file --batch | gitleaks stdin -v" >&2
+  echo "Fix: revoke the key at the provider first, then rewrite the offending commit or rename the path." >&2
   fail=1
-elif [[ $msg_status -ne 0 ]]; then
-  echo "ERROR: gitleaks failed on commit objects (exit $msg_status); the scan cannot be trusted." >&2
+elif [[ $obj_status -ne 0 ]]; then
+  echo "ERROR: gitleaks failed on git objects (exit $obj_status); the scan cannot be trusted." >&2
   fail=1
 fi
 

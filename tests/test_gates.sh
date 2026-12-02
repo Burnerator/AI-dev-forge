@@ -240,7 +240,7 @@ rejects "rejects a tag passed explicitly (CI tag push) with a personal tagger" "
 p="$tmp/msg-secret"; new_project "$p"
 echo x > "$p/x"; git -C "$p" add x
 git -C "$p" commit -qm "deploy with token $(fake_token)"
-rejects "finds a secret that only exists in a commit message" "commit object .* contains [0-9]+ secret" secrets "$p"
+rejects "finds a secret that only exists in a commit message" "git object .* contains [0-9]+ secret" secrets "$p"
 
 # A known-format token in the author/committer display NAME is published in the
 # commit object; the identity check only reads emails, so the metadata scan must
@@ -248,7 +248,7 @@ rejects "finds a secret that only exists in a commit message" "commit object .* 
 p="$tmp/name-secret"; new_project "$p"
 git -C "$p" -c user.name="deploy $(fake_token)" -c user.email="1+test@users.noreply.github.com" \
   commit -q --allow-empty -m "ordinary message"
-rejects "finds a known-format secret in the commit author name" "commit object .* contains" secrets "$p"
+rejects "finds a known-format secret in the commit author name" "git object .* contains" secrets "$p"
 
 # A known-format token in a FILE NAME reaches the remote inside the tree object,
 # and gitleaks' content scan never sees the name of an empty file; the path scan
@@ -257,7 +257,32 @@ p="$tmp/pathname-secret"; new_project "$p"
 pn_tok="$(fake_token)"
 : > "$p/$pn_tok" # an empty file whose NAME is the token
 git -C "$p" add -A; git -C "$p" commit -qm "add an oddly named empty file"
-rejects "finds a known-format secret in a file name" "file path/name" secrets "$p"
+rejects "finds a known-format secret in a file name" "file or directory name" secrets "$p"
+
+# ...and a token as the NAME of an empty subtree (which git log --name-only never
+# lists), crafted with git mktree. The raw tree-object scan catches it.
+p="$tmp/subtree-secret"; new_project "$p"
+st_tok="$(fake_token)"
+st_empty="$(git -C "$p" hash-object -t tree /dev/null)"
+st_root="$(printf '040000 tree %s\t%s\n' "$st_empty" "$st_tok" | git -C "$p" mktree)"
+st_obj="$(printf 'tree %s\nparent %s\nauthor test <1+test@users.noreply.github.com> 0 +0000\ncommitter test <1+test@users.noreply.github.com> 0 +0000\n\nsneaky subtree\n' \
+  "$st_root" "$(git -C "$p" rev-parse HEAD)" | git -C "$p" hash-object -t commit --literally --stdin -w)"
+git -C "$p" update-ref refs/heads/subtree "$st_obj"
+rejects "finds a known-format secret in an empty subtree name" "file or directory name" secrets "$p"
+
+# ...and a REAL push of a commit carrying such an empty subtree is rejected, with
+# nothing reaching the remote (the subtree is grafted onto main's tree so the
+# quality gate still has the project files).
+p="$tmp/subtree-push"; new_project "$p"
+bootstrap_push "$p" main
+sp_tok="$(fake_token)"
+sp_empty="$(git -C "$p" hash-object -t tree /dev/null)"
+sp_root="$(printf '%s\n040000 tree %s\t%s\n' "$(git -C "$p" ls-tree HEAD)" "$sp_empty" "$sp_tok" | git -C "$p" mktree)"
+sp_obj="$(printf 'tree %s\nparent %s\nauthor test <1+test@users.noreply.github.com> 0 +0000\ncommitter test <1+test@users.noreply.github.com> 0 +0000\n\nadd token subtree\n' \
+  "$sp_root" "$(git -C "$p" rev-parse HEAD)" | git -C "$p" hash-object -t commit --literally --stdin -w)"
+git -C "$p" update-ref refs/heads/subtree-push "$sp_obj"
+rejects "a real push with a token-named empty subtree is rejected" "file or directory name" git -C "$p" push origin subtree-push
+check "the token-named subtree did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/subtree-push
 
 # A secret in an extra commit header (encoding/gpgsig/mergetag/custom) transfers to
 # the remote too; scanning raw commit objects catches it where a formatted
@@ -269,7 +294,7 @@ hdr_parent="$(git -C "$p" rev-parse HEAD)"
 hdr_obj="$(printf 'tree %s\nparent %s\nauthor test <1+test@users.noreply.github.com> 0 +0000\ncommitter test <1+test@users.noreply.github.com> 0 +0000\nx-forge-token %s\n\nordinary message\n' \
   "$hdr_tree" "$hdr_parent" "$hdr_tok" | git -C "$p" hash-object -t commit --literally --stdin -w)"
 git -C "$p" update-ref refs/heads/weird "$hdr_obj"
-rejects "finds a secret in an extra commit header" "commit object .* contains" secrets "$p"
+rejects "finds a secret in an extra commit header" "git object .* contains" secrets "$p"
 
 # A known-format token in a pushed branch (or lightweight tag) NAME reaches the
 # remote too, and no object/message scan sees it; the hook scans the ref names.
@@ -813,7 +838,7 @@ rejects "refuses to run with git older than 2.40" "git 2.40 or newer is required
 p="$tmp/push-msg"; new_project "$p"
 bootstrap_push "$p" main
 echo y > "$p/y"; git -C "$p" add y; git -C "$p" commit -qm "token $(fake_token)"
-rejects "blocks a push whose only secret is in a commit message" "commit object .* contains" git -C "$p" push origin main
+rejects "blocks a push whose only secret is in a commit message" "git object .* contains" git -C "$p" push origin main
 check "the commit did not reach the remote" test "$(git -C "$p.remote.git" rev-parse main)" != "$(git -C "$p" rev-parse main)"
 
 p="$tmp/push-tag"; new_project "$p"
