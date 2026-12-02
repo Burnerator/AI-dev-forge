@@ -250,6 +250,14 @@ git -C "$p" -c user.name="deploy $(fake_token)" -c user.email="1+test@users.nore
   commit -q --allow-empty -m "ordinary message"
 rejects "finds a known-format secret in the commit author name" "author/committer names contain" secrets "$p"
 
+# A known-format token in a pushed branch (or lightweight tag) NAME reaches the
+# remote too, and no object/message scan sees it; the hook scans the ref names.
+p="$tmp/refname-secret"; new_project "$p"
+rn_tok="$(fake_token)"
+git -C "$p" switch -qc "$rn_tok" # the branch name IS the token
+rejects "a secret in a pushed branch name is blocked" "ref name" env FORGE_BOOTSTRAP=1 git -C "$p" push origin "$rn_tok"
+check "nothing reached the remote (secret in ref name)" no_remote_ref "$p.remote.git" "refs/heads/$rn_tok"
+
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
 echo "X=1" > "$p/.env"; git -C "$p" add -f .env; git -C "$p" commit -qm "env elsewhere"
@@ -474,7 +482,7 @@ if git init -q --object-format=sha256 "$tmp/sha256-probe" 2>/dev/null; then
   git init -q --bare --object-format=sha256 -b main "$p.remote.git"
   git -C "$p" remote add origin "$p.remote.git"
   git -C "$p" push -q origin main:refs/heads/old # setup only, before enabling the hook
-  git -C "$p" config core.hooksPath .githooks
+  git -C "$p" config core.hooksPath "$(git -C "$p" rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
   check "allows deleting a branch in a SHA-256 repository" git -C "$p" push -q origin :refs/heads/old
   check "the branch was deleted" no_remote_ref "$p.remote.git" refs/heads/old
 else
@@ -628,8 +636,8 @@ check "the pin ref did not reach the remote" no_remote_ref "$p.remote.git" refs/
 
 # The gate is enabled via a git-private hooks dir, so it keeps running even when
 # the checked-out branch's tree has no .githooks/ (a branch from before the forge
-# was adopted). Under the old core.hooksPath=.githooks model that branch dropped
-# the gate and pushed a secret unchecked.
+# was adopted). Under the old worktree-hooks-path model that branch dropped the
+# gate and pushed a secret unchecked.
 p="$tmp/push-preforge"; new_project "$p"
 bootstrap_push "$p" main # pin main (carries the scanner)
 git -C "$p" checkout -q --orphan legacy # a branch predating the forge: no forge files in its tree
@@ -1079,6 +1087,19 @@ git -C "$p" update-index --add --cacheinfo "120000,$tn_link,scripts/check_secret
 git -C "$p" commit -qm "scanner symlink whose target carries a newline"
 rejects "refuses to pin a scanner whose link target contains a newline" "newline" trust "$p" --yes HEAD
 check "the pin is untouched (newline target)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
+
+# A TRAILING newline is the sharp edge: command substitution strips it, so the
+# target "x\n" would be reviewed as "x" (a different tracked file) unless a
+# sentinel keeps it. Fail closed.
+p="$tmp/trust-newline-trailing"; new_project "$p"
+trust "$p" --yes HEAD >/dev/null; good="$(git -C "$p" config forge.trustedCommit)"
+printf 'echo real\n' > "$tmp/tnt-real"; tnt_real="$(git -C "$p" hash-object -w "$tmp/tnt-real")"
+printf 'x\n' > "$tmp/tnt-link"; tnt_link="$(git -C "$p" hash-object -w "$tmp/tnt-link")" # target "x" + trailing newline
+git -C "$p" update-index --add --cacheinfo "100755,$tnt_real,scripts/x" # what the stripped target "x" would resolve to
+git -C "$p" update-index --add --cacheinfo "120000,$tnt_link,scripts/check_secrets.sh"
+git -C "$p" commit -qm "scanner symlink whose target has a trailing newline"
+rejects "refuses to pin a scanner whose link target has a trailing newline" "newline or CR" trust "$p" --yes HEAD
+check "the pin is untouched (trailing newline target)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
 for kind in absolute escaping; do
   p="$tmp/trust-bad-$kind"; new_project "$p"

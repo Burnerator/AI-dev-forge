@@ -38,14 +38,14 @@ resolve() {
   # the walk does not end at a tracked regular file. Prints nothing (success)
   # only if the starting path does not exist at all.
   local commit="$1" start="$2" hops=0 done_path="" rest="$2" comp entry mode cand target
-  # A newline in a path would break the newline-delimited output below (callers
-  # read it line by line, and the scanner check takes the last line), letting the
-  # real target hide behind a different validated file. Git allows newlines in
-  # names, so refuse any; fail closed.
-  if [[ "$start" == *$'\n'* ]]; then
-    echo "ERROR: $start contains a newline in its path; refusing to pin." >&2
-    return 1
-  fi
+  # A newline or CR in a path would break the newline-delimited output below
+  # (callers read it line by line, and the scanner check takes the last line),
+  # letting the real target hide behind a different validated file. Trailing ones
+  # are the sharp edge: `$(...)` strips them, so reads below use a sentinel to
+  # keep them. Git allows these bytes in names, so refuse any; fail closed.
+  case "$start" in
+    *$'\n'*|*$'\r'*) echo "ERROR: $start contains a newline or CR in its path; refusing to pin." >&2; return 1 ;;
+  esac
   while [[ -n "$rest" ]]; do
     comp="${rest%%/*}"
     if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
@@ -75,11 +75,12 @@ resolve() {
         return 1
       fi
       printf '%s\n' "$cand"
-      target="$(git cat-file -p "$commit:$cand")"
-      if [[ "$target" == *$'\n'* ]]; then
-        echo "ERROR: $start links through a target containing a newline; refusing to pin." >&2
-        return 1
-      fi
+      # Sentinel keeps a trailing newline that `$(...)` would otherwise strip, so
+      # a target like "realfile\n" cannot be reviewed as "realfile".
+      target="$(git cat-file -p "$commit:$cand"; printf x)"; target="${target%x}"
+      case "$target" in
+        *$'\n'*|*$'\r'*) echo "ERROR: $start links through a target containing a newline or CR; refusing to pin." >&2; return 1 ;;
+      esac
       if [[ "$target" == /* ]]; then
         echo "ERROR: $start links outside the repository ($target)." >&2
         return 1

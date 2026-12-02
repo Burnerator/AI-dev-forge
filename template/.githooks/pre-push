@@ -106,15 +106,28 @@ checkout() {
 # partial (e.g. sparse) checkout must never silently drop the reviewed policy and
 # fall back to built-in rules.
 verify_raw() {
-  local wt="$1" commit="$2" f real rel want have
+  local wt="$1" commit="$2" f real wtreal rel want have
   for f in scripts/check_secrets.sh .gitleaks.toml .gitleaksignore; do
     if [[ ! -e "$wt/$f" ]]; then
       # Absent from the checkout: fine only if the pinned commit has no such file.
       git -C "$repo_root" cat-file -e "$commit:$f" 2>/dev/null && return 1
       continue
     fi
-    real="$(realpath "$wt/$f")" || return 1
-    rel="${real#"$(realpath "$wt")"/}"
+    # Sentinel capture keeps a trailing newline that `$(...)` would strip (which
+    # would make us hash a different path than the one that actually exists);
+    # realpath failure then shows as an empty value. Any CR/LF in a resolved path
+    # is pathological: fail closed.
+    # realpath prints the path plus a terminating newline. The sentinel x keeps a
+    # filename's OWN trailing newline that $(...) would otherwise strip; then drop
+    # the x and exactly one terminator newline. A real file name with a trailing
+    # newline leaves a second newline here, so the CR/LF check below still catches
+    # it, while an ordinary path passes.
+    real="$(realpath "$wt/$f" 2>/dev/null; printf x)"; real="${real%x}"; real="${real%$'\n'}"
+    wtreal="$(realpath "$wt" 2>/dev/null; printf x)"; wtreal="${wtreal%x}"; wtreal="${wtreal%$'\n'}"
+    [[ -n "$real" && -n "$wtreal" ]] || return 1
+    case "$real" in *$'\n'*|*$'\r'*) return 1 ;; esac
+    case "$wtreal" in *$'\n'*|*$'\r'*) return 1 ;; esac
+    rel="${real#"$wtreal"/}"
     [[ "$rel" == "$real" ]] && return 1 # resolves outside the checkout
     want="$(git -C "$repo_root" rev-parse --verify --quiet "$commit:$rel")" || return 1
     have="$(git -C "$repo_root" hash-object --no-filters "$real")" || return 1
@@ -139,6 +152,7 @@ materialize_lfs() {
 # Read what is being pushed before running any gate.
 refs=()
 shas=()
+ref_names=() # names of refs being created/updated (not deletions), to scan for secrets
 input_lines=() # kept verbatim, to hand to chained hooks
 while IFS= read -r line; do
   input_lines+=("$line")
@@ -161,6 +175,9 @@ while IFS= read -r line; do
   fi
   refs+=("$local_ref")
   shas+=("$local_sha")
+  # Both the local and the destination name reach the remote; scan each.
+  ref_names+=("$local_ref")
+  [[ -n "$remote_ref" && "$remote_ref" != "$local_ref" ]] && ref_names+=("$remote_ref")
 done
 
 # chain_existing_hooks: core.hooksPath replaces the hooks directory, so run what
@@ -173,6 +190,7 @@ done
 # payloads of every pointer in the pushed history from local LFS storage.
 # Fails closed: a payload that is not available locally cannot be inspected.
 trusted_wt=""
+scan_wt="" # a checkout whose pinned rules scan the pushed ref names (set below)
 scan_lfs_payloads() {
   local common storage oid obj st st2 cfg=() count=0 secret=0
   common="$(git -C "$repo_root" rev-parse --git-common-dir)"
@@ -426,6 +444,7 @@ else
   wt="$(checkout "$trusted")" || checkout_failed "pinned commit ${trusted:0:12}"
   worktrees+=("$wt")
   trusted_wt="$wt"
+  scan_wt="$wt"
   if ! verify_raw "$wt" "$trusted"; then
     echo "pre-push: the checked-out scanner differs from the pinned commit's bytes; push aborted." >&2
     exit 1
@@ -440,6 +459,7 @@ for i in "${!shas[@]}"; do
   sha="${shas[$i]}"
   wt="$(checkout "$sha")" || checkout_failed "${refs[$i]} @ ${sha:0:7}"
   worktrees+=("$wt")
+  [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
   if [[ $bootstrap -eq 1 ]]; then
     echo "pre-push: secrets gate on ${refs[$i]} @ ${sha:0:7} (its committed scanner)..."
     if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
@@ -454,6 +474,19 @@ for i in "${!shas[@]}"; do
     exit 1
   fi
 done
+
+# Scan the names of the refs being pushed (a secret in a branch or lightweight
+# tag name reaches the remote too, and the object/message scans never see it),
+# with the same reviewed rules as the checkout used above.
+if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
+  rn_file="$(mktemp "${TMPDIR:-/tmp}/prepush-refnames.XXXXXX")" || exit 1
+  lfs_tmp+=("$rn_file")
+  printf '%s\n' "${ref_names[@]}" >"$rn_file"
+  if ! (cd "$scan_wt" && ./scripts/check_secrets.sh --refs-file "$rn_file"); then
+    echo "pre-push: a pushed ref name contains a secret, push aborted." >&2
+    exit 1
+  fi
+fi
 
 # All gates passed: run the hooks core.hooksPath would otherwise have bypassed.
 chain_existing_hooks "$@"

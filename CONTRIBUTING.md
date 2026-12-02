@@ -21,7 +21,9 @@ You need `git` 2.40 or newer, `bash`, [`shellcheck`](https://www.shellcheck.net)
 ```bash
 git clone https://github.com/Burnerator/AI-dev-forge.git   # or your fork
 cd AI-dev-forge
-git config core.hooksPath .githooks                         # enable the pre-push gates
+fh="$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"    # git-private gate dir
+mkdir -p "$fh" && cp .githooks/pre-push "$fh/pre-push" && chmod +x "$fh/pre-push"  # install the gate there
+git config core.hooksPath "$fh"                             # enable it (survives branch switches)
 git fetch origin && scripts/trust-scanner.sh refs/remotes/origin/main  # pin the reviewed scanner, after reading it
 git config user.email "<id>+<login>@users.noreply.github.com"  # never a personal email
 ```

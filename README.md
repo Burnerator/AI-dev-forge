@@ -35,7 +35,7 @@ git clone https://github.com/Burnerator/AI-dev-forge.git
 
 The installer:
 
-1. copies `template/AGENTS.md`, `template/CLAUDE.md`, the MCP configs and the gates (`pre-push` hook, `scripts/check.sh`, `scripts/check_secrets.sh`, CI workflow, PR template) into the project, **without overwriting** files that already exist (use `--force` to overwrite, `--dry-run` to preview);
+1. copies `template/AGENTS.md`, `template/CLAUDE.md`, the MCP configs and the gates (`pre-push` hook, `scripts/check.sh`, `scripts/check_secrets.sh`, CI workflow, PR template) into the project, **without overwriting** files that already exist (use `--force` to overwrite, `--dry-run` to preview). The one exception is the git-private gate hook (`<git-common-dir>/forge-hooks`): it is forge-owned and reinstalled on every run — that is how you update it;
 2. copies every skill from `skills/` into `.agents/skills/`;
 3. creates `.claude/skills` as a symlink to `.agents/skills` so Claude Code finds the same skills.
 

@@ -40,6 +40,18 @@ for d in skills/*/; do
   grep -q '^description: .\+' <<<"$fm" || { echo "ERROR: $f has no description" >&2; exit 1; }
 done
 
+echo "==> gate enablement uses the git-private absolute path everywhere"
+# Kill the "a file still says .githooks" class: no tracked file may enable the
+# gate via the worktree path instead of the git-private absolute path. The
+# regex does not match its own text (a literal backslash-dot follows "core"),
+# so this line never trips the check.
+if git grep -nE 'core\.hooksPath[[:space:]=]+\.githooks' -- . ; then
+  echo "ERROR: the lines above enable core.hooksPath via the worktree '.githooks' path." >&2
+  echo "  Use the git-private absolute path:" >&2
+  echo "    git config core.hooksPath \"\$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks\"" >&2
+  exit 1
+fi
+
 echo "==> installer tests"
 bash tests/test_install.sh
 

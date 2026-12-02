@@ -203,7 +203,7 @@ if hook_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; the
       chmod 0755 "$pp_tmp"
       mv -f "$pp_tmp" "$fh/pre-push"
       echo "  write   ${fh#"$TARGET"/}/pre-push"
-      echo "          (forge-owned; re-running the installer overwrites it — that is how you update it)"
+      echo "          (forge-owned; the git-private gate hook is reinstalled on every run — that is how you update it)"
     fi
   fi
 fi

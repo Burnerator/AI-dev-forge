@@ -92,6 +92,28 @@ fi
 gl_config=()
 [[ -f .gitleaks.toml ]] && gl_config=(--config "$PWD/.gitleaks.toml")
 
+# --refs-file <path>: scan the names of the refs being pushed (a branch or
+# lightweight-tag name reaches the remote too, and object/message scans never see
+# it). Standalone mode: scans only the names in <path>, with the same rules, then
+# exits. Fails closed if gitleaks is missing or errors.
+if [[ "${1:-}" == "--refs-file" ]]; then
+  [[ -n "${2:-}" && -f "$2" ]] || { echo "ERROR: --refs-file needs a readable file." >&2; exit 1; }
+  command -v gitleaks >/dev/null 2>&1 || { echo "ERROR: gitleaks is not installed; cannot scan ref names." >&2; exit 1; }
+  rn_status=0
+  gitleaks stdin ${gl_config[@]+"${gl_config[@]}"} --redact --no-banner --no-color --exit-code 3 \
+    --ignore-gitleaks-allow <"$2" >/dev/null 2>&1 || rn_status=$?
+  if [[ $rn_status -eq 3 ]]; then
+    echo "ERROR: a pushed ref name (branch or tag) contains a secret (not shown)." >&2
+    echo "Fix: revoke the key at the provider first, then rename the ref." >&2
+    exit 1
+  elif [[ $rn_status -ne 0 ]]; then
+    echo "ERROR: gitleaks failed scanning ref names (exit $rn_status); the scan cannot be trusted." >&2
+    exit 1
+  fi
+  echo "==> pushed ref names: no secrets."
+  exit 0
+fi
+
 # A shallow clone stops at its boundary: older commits would go unchecked.
 if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
   echo "ERROR: shallow clone; the full history cannot be checked." >&2
