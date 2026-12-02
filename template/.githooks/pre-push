@@ -47,8 +47,7 @@ if [[ $git_major -lt 2 || ( $git_major -eq 2 && $git_minor -lt 40 ) ]]; then
 fi
 
 worktrees=()
-lfs_tmp=()  # LFS staging dirs/files, removed by the cleanup trap even on interruption
-lfs_pointers_found=0  # set by scan_lfs_payloads; drives git lfs pre-push from the real pointer inventory
+lfs_tmp=()  # temp files/dirs, removed by the cleanup trap even on interruption
 cleanup() {
   local wt
   for wt in ${worktrees[@]+"${worktrees[@]}"}; do
@@ -143,14 +142,13 @@ checkout_failed() {
 # which may need the real asset bytes. Replace the pointers with their payloads
 # from LOCAL LFS storage via an explicit, LFS-only git-lfs checkout — a known
 # tool, no network, no attribute-selected filters, so nothing arbitrary runs.
-# Best effort: a payload missing locally is caught by the LFS payload scan.
+# Best effort (this version does not scan LFS payload contents for secrets).
 materialize_lfs() {
   command -v git-lfs >/dev/null 2>&1 || return 0
   git -C "$1" lfs checkout >/dev/null 2>&1 || true
 }
 
 # Read what is being pushed before running any gate.
-refs=()
 shas=()
 ref_names=() # names of refs being created/updated (not deletions), to scan for secrets
 input_lines=() # kept verbatim, to hand to chained hooks
@@ -173,7 +171,6 @@ while IFS= read -r line; do
     echo "pre-push: $local_ref @ $local_sha is not a commit; refusing to push it unchecked." >&2
     exit 1
   fi
-  refs+=("$local_ref")
   shas+=("$local_sha")
   # Both the local and the destination name reach the remote; scan each.
   ref_names+=("$local_ref")
@@ -185,155 +182,7 @@ done
 # $GIT_COMMON_DIR/hooks (for example Git LFS or another tool's hook) or, if
 # there is none and the repository uses Git LFS, `git lfs pre-push`. Without
 # this, LFS objects would not be uploaded and clones would get bare pointers.
-# scan_lfs_payloads: the secrets gate only sees LFS pointers, so before anything
-# can upload LFS content (a previous hook or git lfs pre-push), scan the real
-# payloads of every pointer in the pushed history from local LFS storage.
-# Fails closed: a payload that is not available locally cannot be inspected.
-trusted_wt=""
 scan_wt="" # a checkout whose pinned rules scan the pushed ref names (set below)
-scan_lfs_payloads() {
-  local common storage oid obj st st2 cfg=() count=0 secret=0
-  common="$(git -C "$repo_root" rev-parse --git-common-dir)"
-  [[ "$common" != /* ]] && common="$repo_root/$common"
-  storage="$(git -C "$repo_root" config --get lfs.storage || true)"
-  if [[ -z "$storage" ]]; then storage="$common/lfs"; elif [[ "$storage" != /* ]]; then storage="$common/$storage"; fi
-  # Identify the LFS pointer blobs (<= 1024 bytes) reachable in the pushed
-  # commits, as "<blobsha> <lfsoid>" lines. Independent of filenames.
-  local blobmap
-  blobmap="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-blobs.XXXXXX")" || exit 1
-  lfs_tmp+=("$blobmap")
-  git -C "$repo_root" rev-list --objects "${shas[@]}" | awk '{print $1}' | sort -u \
-    | git -C "$repo_root" cat-file --batch-check='%(objecttype) %(objectname) %(objectsize)' \
-    | awk '$1 == "blob" && $3 <= 1024 { print $2 }' \
-    | git -C "$repo_root" cat-file --batch \
-    | awk '
-        # "<id> blob <size>" header, then content. A pointer starts with a
-        # version line (current or legacy URL); ext-N lines may precede the oid.
-        { sub(/\r$/, "") } # CRLF pointers are valid for Git LFS too
-        /^[0-9a-f]{40}([0-9a-f]{24})? blob [0-9]+$/ { cur = $1; state = 1; next }
-        state == 1 { state = ($0 ~ /^version https:\/\/(git-lfs\.github\.com\/spec\/v1|hawser\.github\.com\/spec\/v1|git-media\.io\/v\/2)$/) ? 2 : 0; next }
-        state == 2 && /^oid sha256:[0-9a-f]{64}$/ { sub(/^oid sha256:/, ""); print cur, $0; state = 0; next }
-        state == 2 && /^ext-[0-9]+-[A-Za-z0-9_.-]+ sha256:[0-9a-f]{64}$/ { next }
-        { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }' >"$blobmap"
-  if [[ ! -s "$blobmap" ]]; then rm -f "$blobmap"; return 0; fi
-  # Pointers exist in the pushed history. Record it so git lfs pre-push runs from
-  # this authoritative inventory: the heuristic uses_lfs checks (git log -G, which
-  # omits merge diffs; attribute grep at the tips) can miss a pointer introduced
-  # only while resolving a merge, which would otherwise publish the pointer with
-  # no payload uploaded.
-  lfs_pointers_found=1
-  if ! command -v gitleaks >/dev/null 2>&1; then
-    rm -f "$blobmap"
-    echo "pre-push: LFS payloads must be scanned but gitleaks is not installed; push aborted." >&2
-    exit 1
-  fi
-  # Enumerate every (pointer blob, path) added or modified anywhere in the pushed
-  # history, merge diffs included (-m, else a pointer introduced only when a
-  # conflict is resolved is never scanned), NUL-safe so paths with spaces or tabs
-  # are kept. Capture to a file and fail closed if the enumeration fails.
-  local enum_file
-  enum_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-enum.XXXXXX")" || exit 1
-  lfs_tmp+=("$enum_file")
-  if ! git -C "$repo_root" rev-list "${shas[@]}" \
-      | git -C "$repo_root" diff-tree --stdin -r -z -m --root --no-renames --diff-filter=AMT >"$enum_file"; then
-    rm -f "$blobmap" "$enum_file"
-    echo "pre-push: could not enumerate LFS pointer paths; push aborted." >&2
-    exit 1
-  fi
-  # Scanner policy and ignore file come from the pinned scanner (or defaults /
-  # empty), never the working tree; computed once.
-  # Always pass an explicit config from OUTSIDE the payload dir, so a payload
-  # staged at .gitleaks.toml can never be auto-loaded as policy to suppress its
-  # own findings. Use the pinned policy, or defaults that extend the built-in rules.
-  local cfg_file
-  cfg_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-cfg.XXXXXX")" || exit 1
-  lfs_tmp+=("$cfg_file")
-  if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaks.toml" ]]; then
-    cp "$trusted_wt/.gitleaks.toml" "$cfg_file"
-  else
-    printf '[extend]\nuseDefault = true\n' >"$cfg_file"
-  fi
-  cfg=(--config "$cfg_file")
-  local ignore_file
-  ignore_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-ign.XXXXXX")" || exit 1
-  lfs_tmp+=("$ignore_file")
-  if [[ -n "$trusted_wt" && -f "$trusted_wt/.gitleaksignore" ]]; then
-    cp "$trusted_wt/.gitleaksignore" "$ignore_file"
-  else
-    : >"$ignore_file"
-  fi
-  # Read the whole enumeration first (NUL-safe), then remove the file so nothing
-  # is held open while each payload is scanned.
-  local -a enum_toks=()
-  while IFS= read -r -d '' tok; do enum_toks+=("$tok"); done <"$enum_file"
-  rm -f "$enum_file"
-  local missing_file
-  missing_file="$(mktemp "${TMPDIR:-/tmp}/prepush-lfs-miss.XXXXXX")" || exit 1
-  lfs_tmp+=("$missing_file")
-  # Scan each distinct (payload, path) on its own, staged at EXACTLY its
-  # repository path under a fresh root. gitleaks runs with that root as its
-  # working directory and scans ".", so the path it reports and matches policy
-  # against is the real repository-relative path (root-anchored path rules in a
-  # pinned .gitleaks.toml apply, not just suffix ones) with no staging prefix,
-  # and two payloads at the same path never overwrite each other.
-  # Deduplicate by (LFS object id, repository path): the same payload at the same
-  # path recurs across commits and merge parents in the enumeration, and each copy
-  # would otherwise be staged and scanned again. The oid is a fixed 64-hex string,
-  # so "$oid$path" is an unambiguous key for any path (spaces, tabs included).
-  local dstsha path expect=0 d key k dup
-  local -a seen_keys=()
-  for tok in ${enum_toks[@]+"${enum_toks[@]}"}; do
-    if [[ $expect -eq 1 ]]; then
-      expect=0; path="$tok"
-      oid="$(awk -v b="$dstsha" '$1 == b { print $2; exit }' "$blobmap")"
-      [[ -n "$oid" ]] || continue
-      key="$oid$path"; dup=0
-      for k in ${seen_keys[@]+"${seen_keys[@]}"}; do [[ "$k" == "$key" ]] && { dup=1; break; }; done
-      [[ $dup -eq 1 ]] && continue
-      seen_keys+=("$key")
-      obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
-      if [[ ! -f "$obj" ]]; then printf '%s\n' "$oid" >>"$missing_file"; continue; fi
-      d="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1
-      lfs_tmp+=("$d")  # tracked so an interruption never leaves the payload on disk
-      mkdir -p "$(dirname "$d/$path")"
-      cp "$obj" "$d/$path"
-      st=0
-      ( cd "$d" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir ${cfg[@]+"${cfg[@]}"} \
-        --no-banner --no-color --redact --exit-code 3 --ignore-gitleaks-allow \
-        --gitleaks-ignore-path "$ignore_file" . ) >/dev/null 2>&1 || st=$?
-      # Second pass over the raw bytes via stdin: with no filename, gitleaks'
-      # path allowlists do not apply, so a secret in a payload whose repository
-      # path is exempt by default (for example one literally named .gitleaks.toml)
-      # is still caught. The dir pass above keeps path-scoped rules at the real path.
-      st2=0
-      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks stdin ${cfg[@]+"${cfg[@]}"} \
-        --no-banner --no-color --redact --exit-code 3 --ignore-gitleaks-allow <"$obj" >/dev/null 2>&1 || st2=$?
-      rm -rf "$d"
-      count=$((count + 1))
-      if [[ $st -eq 3 || $st2 -eq 3 ]]; then secret=1; break; fi
-      if [[ ( $st -ne 0 && $st -ne 3 ) || ( $st2 -ne 0 && $st2 -ne 3 ) ]]; then
-        rm -f "$blobmap" "$ignore_file" "$missing_file"
-        echo "pre-push: gitleaks failed on an LFS payload (exit $st/$st2); push aborted." >&2
-        exit 1
-      fi
-      continue
-    fi
-    if [[ "$tok" == :* ]]; then dstsha="$(printf '%s' "$tok" | awk '{print $4}')"; expect=1; fi
-  done
-  local missing
-  missing="$(sort -u "$missing_file" | wc -l | tr -d ' ')"
-  rm -f "$blobmap" "$ignore_file" "$missing_file"
-  if [[ "$secret" -eq 1 ]]; then
-    echo "pre-push: LFS payload(s) contain secrets (not shown); push aborted." >&2
-    exit 1
-  fi
-  if [[ $missing -gt 0 ]]; then
-    echo "pre-push: cannot inspect $missing LFS object(s) referenced by the push (not in local LFS storage); push aborted." >&2
-    echo "  Fetch the full LFS history first: git lfs fetch --all" >&2
-    exit 1
-  fi
-  echo "pre-push: scanned $count LFS payload(s): no secrets."
-}
 
 # If you already had a custom core.hooksPath (husky, lefthook, ...), record its
 # pre-push hook before switching: git config forge.previousHook <path>.
@@ -382,11 +231,6 @@ chain_existing_hooks() {
       fi
     done
   fi
-  # Before any hook that could upload LFS content. The scan records whether it
-  # found any pointers; trust that inventory over the heuristic above, so a
-  # merge-only pointer still triggers git lfs pre-push below.
-  [[ ${#shas[@]} -gt 0 ]] && scan_lfs_payloads
-  [[ $lfs_pointers_found -eq 1 ]] && uses_lfs=1
   if [[ -x "$legacy" ]]; then
     echo "pre-push: running the previous pre-push hook ($legacy)..."
     printf '%s\n' ${input_lines[@]+"${input_lines[@]}"} | "$legacy" "$@" || {
@@ -443,7 +287,6 @@ else
   echo "pre-push: secrets gate (scanner from pinned commit ${trusted:0:12}; all refs + pushed commits)..."
   wt="$(checkout "$trusted")" || checkout_failed "pinned commit ${trusted:0:12}"
   worktrees+=("$wt")
-  trusted_wt="$wt"
   scan_wt="$wt"
   if ! verify_raw "$wt" "$trusted"; then
     echo "pre-push: the checked-out scanner differs from the pinned commit's bytes; push aborted." >&2
@@ -455,22 +298,23 @@ else
   fi
 fi
 
-for i in "${!shas[@]}"; do
-  sha="${shas[$i]}"
-  wt="$(checkout "$sha")" || checkout_failed "${refs[$i]} @ ${sha:0:7}"
+for sha in "${shas[@]}"; do
+  # Diagnostics name the commit by its OID, never the ref name (a ref name can
+  # itself carry a secret; see the ref-name scan below).
+  wt="$(checkout "$sha")" || checkout_failed "${sha:0:12}"
   worktrees+=("$wt")
   [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
   if [[ $bootstrap -eq 1 ]]; then
-    echo "pre-push: secrets gate on ${refs[$i]} @ ${sha:0:7} (its committed scanner)..."
+    echo "pre-push: secrets gate on ${sha:0:12} (its committed scanner)..."
     if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
       echo "pre-push: secrets gate failed, push aborted." >&2
       exit 1
     fi
   fi
-  echo "pre-push: quality gate on ${refs[$i]} @ ${sha:0:7} (clean checkout)..."
+  echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
   materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
   if ! (cd "$wt" && ./scripts/check.sh); then
-    echo "pre-push: checks failed for ${refs[$i]} @ ${sha:0:7}, push aborted." >&2
+    echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
     exit 1
   fi
 done

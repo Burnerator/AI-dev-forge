@@ -59,7 +59,7 @@ Never:
 
 ### Gates
 
-Before proposing a push, run `./scripts/check.sh` (lint + tests) and `./scripts/check_secrets.sh` (no `.env` in history, no leaked keys, noreply commit emails, full clone). The `pre-push` hook and CI run the same scripts; enable the hook once per clone with `git config core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"` and pin its scanner with `scripts/trust-scanner.sh refs/remotes/origin/main`. Never change `forge.trustedCommit` yourself: re-pinning is the developer's decision, after reading the diff.
+Before proposing a push, run `./scripts/check.sh` (lint + tests) and `./scripts/check_secrets.sh` (no `.env` in history, no leaked keys, noreply commit emails, full clone). The `pre-push` hook and CI run the same scripts; enable the hook once per clone with `git config core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"` and pin its scanner with `scripts/trust-scanner.sh refs/remotes/origin/main`. Never change `forge.trustedCommit` yourself: re-pinning is the developer's decision, after reading the diff. **This version does not scan Git LFS payload contents for secrets** — use the gate only on repositories that keep no secrets in LFS-tracked files (LFS payload scanning is a planned follow-up).
 
 ### Reviews
 

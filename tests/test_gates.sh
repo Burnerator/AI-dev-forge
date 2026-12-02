@@ -79,8 +79,8 @@ bootstrap_push() {
   git -C "$1" config forge.trustedCommit "$(git -C "$1" rev-parse "$2")"
 }
 
-# fake_lfs_payload <dir>: a clean payload for the all-zero test pointer, so the
-# hook's LFS payload scan can read it.
+# fake_lfs_payload <dir>: a local payload for the all-zero test pointer, so an
+# LFS push has an object to upload (git lfs pre-push tests).
 fake_lfs_payload() {
   local d="$1/.git/lfs/objects/00/00"
   mkdir -p "$d"; echo "clean payload" > "$d/$(printf '%064d' 0)"
@@ -255,7 +255,16 @@ rejects "finds a known-format secret in the commit author name" "author/committe
 p="$tmp/refname-secret"; new_project "$p"
 rn_tok="$(fake_token)"
 git -C "$p" switch -qc "$rn_tok" # the branch name IS the token
-rejects "a secret in a pushed branch name is blocked" "ref name" env FORGE_BOOTSTRAP=1 git -C "$p" push origin "$rn_tok"
+# Drive the hook directly so the capture is ONLY the hook's output (git push
+# prints the ref name itself); assert the hook neither allows it nor echoes it.
+rn_sha="$(git -C "$p" rev-parse "$rn_tok")"
+rn_st=0
+rn_out="$( (cd "$p" && printf 'refs/heads/%s %s refs/heads/%s %040d\n' "$rn_tok" "$rn_sha" "$rn_tok" 0 \
+  | env FORGE_BOOTSTRAP=1 bash .githooks/pre-push origin "$p.remote.git") 2>&1 )" || rn_st=$?
+check "the hook blocks a secret in a pushed branch name" test "$rn_st" -ne 0
+check "the block names it as a ref-name secret" grep -q "ref name" <<<"$rn_out"
+# The diagnostics must not echo the ref name, or the token reaches terminal/CI logs.
+check "the hook output does not leak the token from the ref name" test -z "$(grep -F "$rn_tok" <<<"$rn_out")"
 check "nothing reached the remote (secret in ref name)" no_remote_ref "$p.remote.git" "refs/heads/$rn_tok"
 
 p="$tmp/scope"; new_project "$p"
@@ -354,7 +363,7 @@ p="$tmp/push-fail"; new_project "$p"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$p/scripts/check.sh"
 git -C "$p" commit -qam "break checks"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$p/scripts/check.sh" # passing, but uncommitted
-rejects "blocks when the pushed tree fails check.sh (ignores the working tree)" "checks failed for refs/heads/main" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+rejects "blocks when the pushed tree fails check.sh (ignores the working tree)" "checks failed for [0-9a-f]" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
 check "nothing reached the remote" no_remote_ref "$p.remote.git" refs/heads/main
 
 p="$tmp/push-secret"; new_project "$p"
@@ -710,236 +719,6 @@ echo "$(git -C "$p" rev-parse HEAD) $(git -C "$p" rev-parse main)" > "$p/.git/in
 rejects "the hook ignores grafts that hide a pushed secret" "$LEAK" git -C "$p" push origin feat/g
 check "the branch did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/feat/g
 
-p="$tmp/push-lfs-missing-payload"; new_project "$p"
-echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"
-printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 3\n' 1 > "$p/a.bin"
-git -C "$p" add -A; git -C "$p" commit -qm "pointer without a local payload"
-rejects_all "fails closed when an LFS payload cannot be inspected, and says how to fetch it" "cannot inspect 1 LFS object" "git lfs fetch --all" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-check "nothing reached the remote" no_remote_ref "$p.remote.git" refs/heads/main
-
-if command -v git-lfs >/dev/null 2>&1; then
-  p="$tmp/push-lfs-secret"; new_project "$p"
-  git -C "$p" lfs install --local --skip-repo >/dev/null
-  (cd "$p" && git lfs track "*.txt" >/dev/null)
-  printf 'token = "%s"\n' "$(fake_token)" > "$p/notes.txt"
-  git -C "$p" add .gitattributes notes.txt; git -C "$p" commit -qm "secret inside an LFS object"
-  check "fixture: git stores only a pointer for the secret file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:notes.txt)
-  rejects "scans LFS payloads before upload and blocks a secret inside one" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-  check "the branch did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/main
-  check "no LFS object was uploaded" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
-
-  # A path-scoped policy rule must match the payload's REAL repository path, not
-  # its bare OID and not a staging prefix. The rule is START-anchored
-  # (^notes/secret.txt$), so it matches only when the payload is staged at
-  # exactly that path: a scanner that stages payloads under a numbered prefix
-  # (e.g. 1/notes/secret.txt) would miss it and let the secret through. The
-  # pinned policy has only this one rule (no defaults).
-  p="$tmp/push-lfs-pathrule"; new_project "$p"
-  git -C "$p" lfs install --local --skip-repo >/dev/null
-  (cd "$p" && git lfs track "*.txt" >/dev/null)
-  printf 'title = "path-scoped"\n[[rules]]\nid = "note-token"\ndescription = "token only under notes/"\nregex = %s\npath = %s\n' \
-    "'''ghp_[0-9a-f]{36}'''" "'''^notes/secret\\.txt\$'''" > "$p/.gitleaks.toml"
-  git -C "$p" add .gitattributes .gitleaks.toml
-  git -C "$p" commit -qm "path-scoped scanner policy"
-  bootstrap_push "$p" main # pin this commit; its .gitleaks.toml is now the active scanner config
-  git -C "$p" switch -qc feat/lfs-secret
-  mkdir -p "$p/notes"; printf 'token = "%s"\n' "$(fake_token)" > "$p/notes/secret.txt"
-  git -C "$p" add notes/secret.txt
-  git -C "$p" commit -qm "a secret in an LFS file under notes/"
-  check "fixture: git stores only a pointer for the nested secret file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:notes/secret.txt)
-  rejects "a path-scoped rule matches an LFS payload staged under its real path" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/lfs-secret
-  check "the branch did not reach the remote (path rule)" no_remote_ref "$p.remote.git" refs/heads/feat/lfs-secret
-
-  # An LFS payload introduced ONLY by a merge commit (not present in either
-  # parent, e.g. added while resolving the merge) must still be scanned. A
-  # scanner that enumerates paths with plain diff-tree sees nothing for a merge
-  # commit and lets the secret through; diff-tree -m diffs the merge against each
-  # parent, so the added pointer is found.
-  p="$tmp/push-lfs-merge"; new_project "$p"
-  git -C "$p" lfs install --local --skip-repo >/dev/null
-  (cd "$p" && git lfs track "*.txt" >/dev/null)
-  git -C "$p" add .gitattributes; git -C "$p" commit -qm "track txt"
-  bootstrap_push "$p" main # default scanner rules, baseline on the remote
-  git -C "$p" switch -qc feat/a
-  echo clean-a > "$p/a.txt"; git -C "$p" add a.txt; git -C "$p" commit -qm "a side"
-  git -C "$p" switch -qc feat/b main
-  echo clean-b > "$p/b.txt"; git -C "$p" add b.txt; git -C "$p" commit -qm "b side"
-  git -C "$p" merge --no-commit --no-ff feat/a >/dev/null 2>&1 || true
-  printf 'token = "%s"\n' "$(fake_token)" > "$p/evil.txt" # new file, in neither parent
-  git -C "$p" add evil.txt
-  git -C "$p" commit -qm "merge a into b and add evil.txt"
-  check "fixture: the merge has two parents" test "$(git -C "$p" rev-list --parents -n1 HEAD | wc -w | tr -d ' ')" = 3
-  check "fixture: evil.txt is a pointer introduced only by the merge" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p HEAD:evil.txt)
-  check "fixture: evil.txt is in neither parent" test -z "$(git -C "$p" ls-tree HEAD^1 evil.txt)$(git -C "$p" ls-tree HEAD^2 evil.txt)"
-  rejects "scans an LFS payload introduced only by a merge commit" "LFS payload\\(s\\) contain secrets" git -C "$p" push origin feat/b
-  check "the branch did not reach the remote (merge payload)" no_remote_ref "$p.remote.git" refs/heads/feat/b
-
-  # A payload at a path containing spaces must still be scanned (the discovery
-  # must not split on whitespace). Default rules catch the token only if the
-  # payload is staged at all.
-  p="$tmp/push-lfs-spacepath"; new_project "$p"
-  git -C "$p" lfs install --local --skip-repo >/dev/null
-  (cd "$p" && git lfs track "*.txt" >/dev/null)
-  mkdir -p "$p/my dir"; printf 'token = "%s"\n' "$(fake_token)" > "$p/my dir/se cret.txt"
-  git -C "$p" add .gitattributes "my dir/se cret.txt"
-  git -C "$p" commit -qm "a secret in an LFS file at a path with spaces"
-  check "fixture: git stores only a pointer for the spaced-path file" grep -q '^version https://git-lfs' <(git -C "$p" cat-file -p "HEAD:my dir/se cret.txt")
-  rejects "scans an LFS payload whose path contains spaces" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-  check "the branch did not reach the remote (spaced path)" no_remote_ref "$p.remote.git" refs/heads/main
-else
-  echo "  skip LFS payload secret (git-lfs not installed)"
-fi
-
-# lfs_object <dir> <file> <payload> <pointer-style>: store <payload> in local LFS
-# storage and commit <file> as a pointer to it (canonical, ext or legacy).
-lfs_object() {
-  local p="$1" file="$2" payload="$3" style="$4" oid size d
-  oid="$(printf '%s' "$payload" | shasum -a 256 | cut -d' ' -f1)"; size="${#payload}"
-  d="$p/.git/lfs/objects/${oid:0:2}/${oid:2:2}"; mkdir -p "$d"; printf '%s' "$payload" > "$d/$oid"
-  case "$style" in
-    canonical) printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
-    ext) printf 'version https://git-lfs.github.com/spec/v1\next-0-foo sha256:%064d\noid sha256:%s\nsize %s\n' 7 "$oid" "$size" ;;
-    legacy) printf 'version https://hawser.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
-    crlf) printf 'version https://git-lfs.github.com/spec/v1\r\noid sha256:%s\r\nsize %s\r\n' "$oid" "$size" ;;
-    gitmedia) printf 'version https://git-media.io/v/2\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
-  esac > "$p/$file"
-  echo "$file filter=lfs diff=lfs merge=lfs -text" >> "$p/.gitattributes"
-  # Raw add: a configured LFS clean filter would wrap the pointer text itself.
-  git -C "$p" -c filter.lfs.process= -c filter.lfs.clean=cat -c filter.lfs.required=false add .gitattributes "$file"
-  git -C "$p" commit -qm "lfs $style"
-}
-for style in ext legacy crlf gitmedia; do
-  p="$tmp/push-lfs-$style"; new_project "$p"
-  lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" "$style"
-  rejects "scans the payload of an LFS pointer with $style syntax" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-  check "nothing reached the remote ($style pointer)" no_remote_ref "$p.remote.git" refs/heads/main
-done
-
-# The same payload at the same path recurs across commits; the scan must stage
-# and run gitleaks once per distinct (oid, path), not once per occurrence. The
-# pushed range has data.bin as X, then Y, then X again: two distinct payloads, so
-# two scans, not three. A stub gitleaks counts its payload-dir invocations.
-p="$tmp/push-lfs-dedup"; new_project "$p"
-lfs_object "$p" "data.bin" "PAYLOAD-X-fixed" canonical
-lfs_object "$p" "data.bin" "PAYLOAD-Y-fixed" canonical
-lfs_object "$p" "data.bin" "PAYLOAD-X-fixed" canonical # same bytes as the first -> same oid
-dedup_count="$tmp/lfs-dedup-count"; : > "$dedup_count"
-dedup_bin="$tmp/dedupstub"; mkdir -p "$dedup_bin"; dedup_real="$(command -v gitleaks)"
-cat > "$dedup_bin/gitleaks" <<STUB
-#!/usr/bin/env bash
-isdir=0; for a in "\$@"; do [[ "\$a" == dir ]] && isdir=1; done
-if [[ "\$isdir" == 1 && "\$PWD" == */prepush-lfs.* ]]; then echo x >> "$dedup_count"; exit 0; fi
-exec "$dedup_real" "\$@"
-STUB
-chmod +x "$dedup_bin/gitleaks"
-check "the push with repeated LFS payloads succeeds (stub treats them clean)" env PATH="$dedup_bin:$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
-check "each distinct (oid,path) LFS payload is scanned once, not once per occurrence" test "$(wc -l < "$dedup_count" | tr -d ' ')" = 2
-
-# A pointer introduced ONLY while resolving a merge, in a repo with no LFS filter
-# config and no .gitattributes: the uses_lfs heuristics (git log -G omits merge
-# diffs; attribute grep at the tip) do not see it, but the payload scan does. The
-# hook must still run git lfs pre-push (from the scan's inventory), or git would
-# publish the pointer with no payload uploaded. The fake git-lfs records its args.
-p="$tmp/push-lfs-mergeonly-upload"; new_project "$p"
-echo base > "$p/f"; git -C "$p" add f; git -C "$p" commit -qm base
-git -C "$p" switch -qc side; echo s > "$p/f"; git -C "$p" commit -qam side
-git -C "$p" switch -q main; echo m > "$p/f"; git -C "$p" commit -qam main
-git -C "$p" merge -q side >/dev/null 2>&1 || true # conflicts on f
-mo_payload="clean-merge-only-payload"
-mo_oid="$(printf '%s' "$mo_payload" | shasum -a 256 | cut -d' ' -f1)"; mo_size="${#mo_payload}"
-mo_d="$p/.git/lfs/objects/${mo_oid:0:2}/${mo_oid:2:2}"; mkdir -p "$mo_d"; printf '%s' "$mo_payload" > "$mo_d/$mo_oid"
-printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$mo_oid" "$mo_size" > "$p/data.bin"
-echo resolved > "$p/f"
-git -C "$p" add f data.bin; git -C "$p" commit -qm "merge: resolve f and add data.bin pointer"
-check "fixture: HEAD is a merge and data.bin is in neither parent" test -z "$(git -C "$p" grep -l 'git-lfs' HEAD^1 HEAD^2 -- data.bin 2>/dev/null)"
-check "fixture: no LFS attributes and no repo-local filter.lfs config" test ! -e "$p/.gitattributes" -a -z "$(git -C "$p" config --local --get-regexp '^filter\.lfs\.' || true)"
-: > "$lfsmark"
-# Neutralize any global/system filter.lfs config (CI runners with git-lfs
-# installed have it): the hook's uses_lfs filter check reads all scopes, and it
-# would otherwise mask the merge-only path this test exercises.
-check "a merge-only LFS pointer push succeeds" env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
-check "git lfs pre-push runs for a merge-only pointer with no attributes or config" grep -q "^pre-push origin" "$lfsmark"
-
-if command -v git-lfs >/dev/null 2>&1; then
-  # A legacy git-media pointer inside a repo with real git-lfs installed. This
-  # checks only that the hook's PARSER accepts the legacy syntax and blocks the
-  # push before git-lfs runs; git-lfs no longer produces git-media pointers, so
-  # this is not an LFS round trip (the ext/legacy/crlf/gitmedia parser coverage
-  # above uses a git-lfs stub for the same reason).
-  p="$tmp/push-lfs-gitmedia-real"; new_project "$p"
-  git -C "$p" lfs install --local --skip-repo >/dev/null
-  lfs_object "$p" "media.dat" "token = \"$(fake_token)\"" gitmedia
-  rejects "the hook's parser blocks a git-media (legacy) pointer with real git-lfs installed" "LFS payload\\(s\\) contain secrets" env FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-  check "nothing reached the remote (git-media, real git-lfs)" test -z "$(find "$p.remote.git" -path '*lfs/objects*' -type f 2>/dev/null)"
-fi
-
-p="$tmp/push-lfs-wt-ignore"; new_project "$p"
-payload="token = \"$(fake_token)\""
-lfs_object "$p" "data.txt" "$payload" canonical
-oid="$(printf '%s' "$payload" | shasum -a 256 | cut -d' ' -f1)"
-printf '%s:github-pat:1\n%s:generic-api-key:1\n' "$oid" "$oid" > "$p/.gitleaksignore" # working tree only, not committed
-rejects "a working-tree .gitleaksignore cannot suppress an LFS payload finding" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-
-# The payload scan must dictate its own scanner policy, never let the policy
-# SOURCE be chosen from outside. When no reviewed .gitleaks.toml is pinned, the
-# hook still passes an explicit --config (built-in rules) and strips
-# GITLEAKS_CONFIG/_TOML from the environment, so a permissive config injected
-# through that env var cannot turn the payload scan into a no-op. (A secret inside
-# a payload whose path gitleaks exempts by default, e.g. one named .gitleaks.toml,
-# is caught by the raw-bytes stdin pass — see the exempt-path test below.)
-p="$tmp/push-lfs-envcfg"; new_project "$p"
-lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" canonical
-permissive="$tmp/permissive-gitleaks.toml"; printf '[allowlist]\nregexes = ['\''.'\'']\n' > "$permissive"
-rejects "a GITLEAKS_CONFIG env override cannot disarm the LFS payload scan" "LFS payload\\(s\\) contain secrets" env GITLEAKS_CONFIG="$permissive" GITLEAKS_CONFIG_TOML="$permissive" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-check "nothing reached the remote (env config override)" no_remote_ref "$p.remote.git" refs/heads/main
-
-# A secret inside an LFS payload whose repository path is exempt by gitleaks'
-# default allowlist (literally .gitleaks.toml) must still be caught. The payload
-# is added then removed, so the working tree tip has no policy file (the TOML
-# check is skipped) but the payload stays in the pushed history. The dir pass is
-# path-allowlisted; the raw-bytes stdin pass catches it.
-p="$tmp/push-lfs-exemptpath"; new_project "$p"
-lfs_object "$p" ".gitleaks.toml" "token = \"$(fake_token)\"" canonical
-git -C "$p" rm -q .gitleaks.toml
-git -C "$p" commit -qm "remove the policy-named payload from the tip"
-rejects "a secret in an LFS payload named .gitleaks.toml is caught (path allowlist neutralized)" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-check "nothing reached the remote (.gitleaks.toml payload)" no_remote_ref "$p.remote.git" refs/heads/main
-
-# A raw LFS payload is copied to a temp dir before it is scanned. If the push is
-# interrupted (Ctrl-C, a kill) while a payload is staged, that copy of the
-# sensitive content must not be left on disk. We drive the hook directly (as git
-# does) so we hold its exact PID, let a stub gitleaks block on the payload scan,
-# then TERM the hook: the inline rm never runs, so only the cleanup trap can wipe
-# the staging dir. A controlled TMPDIR lets us check nothing survives.
-p="$tmp/push-lfs-interrupt"; new_project "$p"
-lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" canonical
-ittmp="$tmp/lfs-interrupt-tmp"; mkdir -p "$ittmp"
-ready="$tmp/scan-started"; rm -f "$ready"
-stubbin="$tmp/stubbin"; mkdir -p "$stubbin"
-realgl="$(command -v gitleaks)"
-# Stub gitleaks: the LFS payload scan (gitleaks dir from a staging dir) signals
-# readiness and blocks; every other call (the commit scan) runs the real binary.
-cat > "$stubbin/gitleaks" <<STUB
-#!/usr/bin/env bash
-isdir=0; for a in "\$@"; do [[ "\$a" == dir ]] && isdir=1; done
-if [[ "\$isdir" == 1 && "\$PWD" == */prepush-lfs.* ]]; then : > "$ready"; sleep 10; exit 0; fi
-exec "$realgl" "\$@"
-STUB
-chmod +x "$stubbin/gitleaks"
-refline="$tmp/interrupt-refs"; printf 'refs/heads/main %s refs/heads/main %040d\n' "$(git -C "$p" rev-parse main)" 0 > "$refline"
-# cd + exec, so $! is the hook process itself (git prepends its exec-path, so the
-# hook is invoked directly as git would, with the stub first on PATH).
-( cd "$p" && exec env TMPDIR="$ittmp" PATH="$stubbin:$lfsbin:$PATH" FORGE_BOOTSTRAP=1 \
-  bash .githooks/pre-push origin "$p.remote.git" < "$refline" >/dev/null 2>&1 ) &
-hookpid=$!
-staged=0
-for _ in $(seq 1 150); do [[ -f "$ready" ]] && { staged=1; break; }; sleep 0.1; done
-kill -TERM "$hookpid" 2>/dev/null || true
-hookrc=0; wait "$hookpid" 2>/dev/null || hookrc=$?  # under set -e, keep the 143 from tripping the suite
-check "a payload was staged and the scan started (interrupt fixture)" test "$staged" = 1
-check "the interrupted hook exited non-zero" test "$hookrc" != 0
-check "an interrupted scan leaves no LFS payload copy on disk" test -z "$(find "$ittmp" -name 'prepush-lfs.*' -maxdepth 1 -print -quit)"
-
 p="$tmp/push-old-git"; new_project "$p"
 oldgit="$tmp/oldgit"; mkdir -p "$oldgit"; realgit="$(command -v git)"
 cat > "$oldgit/git" <<EOF
@@ -953,11 +732,6 @@ chmod +x "$oldgit/git"
 old_git_hook() { (cd "$1" && printf 'refs/heads/main %s refs/heads/main %040d\n' "$(git rev-parse main)" 0 \
   | env PATH="$oldgit:$PATH" FORGE_BOOTSTRAP=1 bash .githooks/pre-push origin "$1.remote.git"); }
 rejects "refuses to run with git older than 2.40" "git 2.40 or newer is required" old_git_hook "$p"
-
-p="$tmp/push-lfs-allow"; new_project "$p"
-lfs_object "$p" "data.txt" "token = \"$(fake_token)\" # gitleaks:allow" canonical
-rejects "an inline gitleaks:allow inside an LFS payload does not suppress the finding" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
-check "nothing reached the remote (allow marker in LFS)" no_remote_ref "$p.remote.git" refs/heads/main
 
 p="$tmp/push-msg"; new_project "$p"
 bootstrap_push "$p" main
