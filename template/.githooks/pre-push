@@ -303,11 +303,17 @@ else
   fi
 fi
 
+# Check out every pushed tip once (clean, filter-free). No commit code runs in
+# this loop: in bootstrap mode it scans each tip with its own committed scanner,
+# and in both modes it fixes scan_wt (the checkout whose reviewed rules scan the
+# pushed ref names) and keeps the checkouts for the quality gate below.
+# Diagnostics name the commit by its OID, never the ref name (a ref name can
+# itself carry a secret; see the ref-name scan below).
+sha_wts=()
 for sha in "${shas[@]}"; do
-  # Diagnostics name the commit by its OID, never the ref name (a ref name can
-  # itself carry a secret; see the ref-name scan below).
   wt="$(checkout "$sha")" || checkout_failed "${sha:0:12}"
   worktrees+=("$wt")
+  sha_wts+=("$wt")
   [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
   if [[ $bootstrap -eq 1 ]]; then
     echo "pre-push: secrets gate on ${sha:0:12} (its committed scanner)..."
@@ -316,17 +322,14 @@ for sha in "${shas[@]}"; do
       exit 1
     fi
   fi
-  echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
-  materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
-  if ! (cd "$wt" && ./scripts/check.sh); then
-    echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
-    exit 1
-  fi
 done
 
 # Scan the names of the refs being pushed (a secret in a branch or lightweight
 # tag name reaches the remote too, and the object/message scans never see it),
-# with the same reviewed rules as the checkout used above.
+# with the same reviewed rules as the checkout used above. This runs BEFORE the
+# quality gate below: check.sh executes the pushed commit's own code, which could
+# otherwise modify scan_wt's scanner (after verify_raw) before this scan reads it.
+# All secret scanning therefore completes on bytes no commit code has touched.
 if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
   rn_file="$(mktemp "${TMPDIR:-/tmp}/prepush-refnames.XXXXXX")" || exit 1
   lfs_tmp+=("$rn_file")
@@ -336,6 +339,19 @@ if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
     exit 1
   fi
 fi
+
+# Quality gate LAST: it runs the pushed commit's code (check.sh), so every secret
+# scan above (history, metadata, ref names) has already passed.
+for i in "${!shas[@]}"; do
+  sha="${shas[$i]}"
+  wt="${sha_wts[$i]}"
+  echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
+  materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
+  if ! (cd "$wt" && ./scripts/check.sh); then
+    echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
+    exit 1
+  fi
+done
 
 # All gates passed: run the hooks core.hooksPath would otherwise have bypassed.
 chain_existing_hooks "$@"

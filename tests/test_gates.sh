@@ -240,7 +240,7 @@ rejects "rejects a tag passed explicitly (CI tag push) with a personal tagger" "
 p="$tmp/msg-secret"; new_project "$p"
 echo x > "$p/x"; git -C "$p" add x
 git -C "$p" commit -qm "deploy with token $(fake_token)"
-rejects "finds a secret that only exists in a commit message" "commit messages or author/committer names contain [0-9]+ secret" secrets "$p"
+rejects "finds a secret that only exists in a commit message" "commit object .* contains [0-9]+ secret" secrets "$p"
 
 # A known-format token in the author/committer display NAME is published in the
 # commit object; the identity check only reads emails, so the metadata scan must
@@ -248,7 +248,28 @@ rejects "finds a secret that only exists in a commit message" "commit messages o
 p="$tmp/name-secret"; new_project "$p"
 git -C "$p" -c user.name="deploy $(fake_token)" -c user.email="1+test@users.noreply.github.com" \
   commit -q --allow-empty -m "ordinary message"
-rejects "finds a known-format secret in the commit author name" "author/committer names contain" secrets "$p"
+rejects "finds a known-format secret in the commit author name" "commit object .* contains" secrets "$p"
+
+# A known-format token in a FILE NAME reaches the remote inside the tree object,
+# and gitleaks' content scan never sees the name of an empty file; the path scan
+# catches it.
+p="$tmp/pathname-secret"; new_project "$p"
+pn_tok="$(fake_token)"
+: > "$p/$pn_tok" # an empty file whose NAME is the token
+git -C "$p" add -A; git -C "$p" commit -qm "add an oddly named empty file"
+rejects "finds a known-format secret in a file name" "file path/name" secrets "$p"
+
+# A secret in an extra commit header (encoding/gpgsig/mergetag/custom) transfers to
+# the remote too; scanning raw commit objects catches it where a formatted
+# message/name scan would not.
+p="$tmp/header-secret"; new_project "$p"
+hdr_tok="$(fake_token)"
+hdr_tree="$(git -C "$p" rev-parse 'HEAD^{tree}')"
+hdr_parent="$(git -C "$p" rev-parse HEAD)"
+hdr_obj="$(printf 'tree %s\nparent %s\nauthor test <1+test@users.noreply.github.com> 0 +0000\ncommitter test <1+test@users.noreply.github.com> 0 +0000\nx-forge-token %s\n\nordinary message\n' \
+  "$hdr_tree" "$hdr_parent" "$hdr_tok" | git -C "$p" hash-object -t commit --literally --stdin -w)"
+git -C "$p" update-ref refs/heads/weird "$hdr_obj"
+rejects "finds a secret in an extra commit header" "commit object .* contains" secrets "$p"
 
 # A known-format token in a pushed branch (or lightweight tag) NAME reaches the
 # remote too, and no object/message scan sees it; the hook scans the ref names.
@@ -438,6 +459,21 @@ printf 'token = "%s"\n' "$(fake_token)" > "$p/config.txt"
 git -C "$p" add -A; git -C "$p" commit -qm "weaken scanner and add config"
 rejects "uses the default branch's scanner, not one committed on the branch" "secrets gate failed" git -C "$p" push origin feat/weaken
 check "the branch did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/feat/weaken
+
+# Ordering: every secret scan (ref names included) runs BEFORE the quality gate
+# executes the pushed commit's own code, so a malicious check.sh cannot tamper
+# with the pending scan. A commit whose check.sh fails, pushed to a secret-named
+# branch, is still rejected FOR the ref name (the scan ran first), not for checks.
+p="$tmp/scan-order"; new_project "$p"
+bootstrap_push "$p" main
+printf '#!/usr/bin/env bash\nexit 1\n' > "$p/scripts/check.sh"
+git -C "$p" commit -qam "make checks fail"
+so_tok="$(fake_token)"
+git -C "$p" switch -qc "$so_tok"
+rejects "secret scanning runs before the quality gate executes commit code" "ref name" \
+  git -C "$p" push origin "$so_tok"
+check "the secret-named branch did not reach the remote (ordering)" \
+  no_remote_ref "$p.remote.git" "refs/heads/$so_tok"
 
 p="$tmp/push-unset"; new_project "$p"
 git -C "$p" config forge.trustedCommit refs/remotes/origin/main
@@ -777,7 +813,7 @@ rejects "refuses to run with git older than 2.40" "git 2.40 or newer is required
 p="$tmp/push-msg"; new_project "$p"
 bootstrap_push "$p" main
 echo y > "$p/y"; git -C "$p" add y; git -C "$p" commit -qm "token $(fake_token)"
-rejects "blocks a push whose only secret is in a commit message" "commit messages or author/committer names contain" git -C "$p" push origin main
+rejects "blocks a push whose only secret is in a commit message" "commit object .* contains" git -C "$p" push origin main
 check "the commit did not reach the remote" test "$(git -C "$p.remote.git" rev-parse main)" != "$(git -C "$p" rev-parse main)"
 
 p="$tmp/push-tag"; new_project "$p"
