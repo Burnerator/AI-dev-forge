@@ -162,13 +162,18 @@ while IFS= read -r line; do
   # later rewrite removed from the branches. Refuse to push it to the remote (a
   # deletion, handled above, is fine).
   if [[ "$local_ref" == refs/forge/* || "$remote_ref" == refs/forge/* ]]; then
-    echo "pre-push: refusing to push $local_ref -> ${remote_ref:-?}: the forge pin ref is local-only." >&2
+    # Do not echo $local_ref/$remote_ref: a ref name can itself carry a secret and
+    # these early paths run before the ref-name scan, so a raw name would reach
+    # terminal/CI logs. The namespace is enough to diagnose.
+    echo "pre-push: refusing to push a refs/forge/* ref (name not shown): the forge pin ref is local-only." >&2
     echo "  Publishing it (e.g. git push --mirror) could republish rewritten-away history." >&2
     echo "  Push explicit branches and tags instead." >&2
     exit 1
   fi
   if ! git -C "$repo_root" cat-file -e "${local_sha}^{commit}" 2>/dev/null; then
-    echo "pre-push: $local_ref @ $local_sha is not a commit; refusing to push it unchecked." >&2
+    # $local_sha is a git-computed object id (safe to show); $local_ref is a
+    # user-chosen name that can carry a secret and is not scanned yet, so omit it.
+    echo "pre-push: a pushed ref ($local_sha, name not shown) is not a commit; refusing to push it unchecked." >&2
     exit 1
   fi
   shas+=("$local_sha")

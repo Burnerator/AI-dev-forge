@@ -265,7 +265,16 @@ check "the hook blocks a secret in a pushed branch name" test "$rn_st" -ne 0
 check "the block names it as a ref-name secret" grep -q "ref name" <<<"$rn_out"
 # The diagnostics must not echo the ref name, or the token reaches terminal/CI logs.
 check "the hook output does not leak the token from the ref name" test -z "$(grep -F "$rn_tok" <<<"$rn_out")"
-check "nothing reached the remote (secret in ref name)" no_remote_ref "$p.remote.git" "refs/heads/$rn_tok"
+# ...and a REAL git push of a token-named branch is rejected end to end, with
+# nothing reaching the remote. (git push echoes the ref name itself, so the
+# no-leak assertion stays with the direct-hook call above; this proves the wiring
+# a direct invocation cannot: a genuine push is blocked and the ref never lands.)
+p="$tmp/refname-push"; new_project "$p"
+bootstrap_push "$p" main
+rp_tok="$(fake_token)"
+git -C "$p" switch -qc "$rp_tok" # the branch name IS the token
+rejects "a real push of a secret-named branch is rejected" "ref name" git -C "$p" push origin "$rp_tok"
+check "the secret-named branch did not reach the remote" no_remote_ref "$p.remote.git" "refs/heads/$rp_tok"
 
 # CI must catch a known-format token in a pushed ref NAME too, with the SAME
 # detection the hook uses (check_secrets.sh --refs-file). A live GitHub run is
@@ -293,6 +302,20 @@ rejects "default scope sees every local branch" "$ENV" secrets "$p"
 check "--only ignores unrelated branches (CI on a clean commit)" secrets "$p" --only main
 rejects "--only still scans the given history" "$ENV" secrets "$p" --only unrelated
 rejects "--only without revisions is refused" "needs at least one revision" secrets "$p" --only
+
+# The scanner pin (refs/forge/*) is local-only and never published, so a secret
+# rewritten out of the branches but still reachable from the pin must not block an
+# otherwise-clean scan. (Drop the refs/forge exclusion in check_secrets.sh and
+# this check fails — the pinned leaky commit would be scanned again.)
+p="$tmp/pin-rewrite"; new_project "$p"
+printf 'token = "%s"\n' "$(fake_token)" > "$p/leak.txt"
+git -C "$p" add leak.txt; git -C "$p" commit -qm "add secret"
+git -C "$p" update-ref refs/forge/trusted-scanner HEAD # pin keeps the leaky commit reachable
+git -C "$p" reset -q --hard HEAD~1 # branches no longer contain the secret
+check "fixture: the pin still reaches the rewritten-away secret commit" \
+  git -C "$p" cat-file -e 'refs/forge/trusted-scanner^{commit}'
+check "a secret reachable only from the local-only forge pin does not block a clean scan" \
+  secrets "$p"
 
 # A fake gitleaks first in PATH, to prove the gate fails closed.
 fakebin="$tmp/fakebin"; mkdir -p "$fakebin"

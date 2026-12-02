@@ -121,7 +121,12 @@ if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
   exit 1
 fi
 
-scope=(--all)
+# --all would also traverse refs/forge/* (the local-only scanner pin), which the
+# pre-push hook refuses to publish. A secret rewritten out of the branches but
+# still reachable from that pin would otherwise block an otherwise-clean push,
+# and scanning it buys nothing because it never reaches the remote. Exclude it;
+# the pushed tips are still scanned, added explicitly as <revs> below.
+scope=(--exclude='refs/forge/*' --all)
 if [[ "${1:-}" == "--tag" ]]; then
   if [[ $# -ne 3 ]]; then
     echo "ERROR: --tag needs <tag-ref> <expected-object-id>." >&2
