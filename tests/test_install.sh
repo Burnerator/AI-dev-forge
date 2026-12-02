@@ -65,6 +65,13 @@ p="$tmp/forge-hooks-filelink"; mkdir "$p"; git -C "$p" init -q
 mkdir -p "$p/.git/forge-hooks"; ln -s "$out_dir/evil" "$p/.git/forge-hooks/pre-push" # the hook file is a symlink
 refuses "refuses to install the gate through a symlinked pre-push" "$install" "$p"
 check "the symlinked pre-push target is untouched" test "$(cat "$out_dir/evil")" = sentinel
+# A directory where the hook file belongs: a plain mv would drop the hook inside
+# it and report success. Rejected in preflight, before any project file is copied.
+p="$tmp/forge-hooks-prepush-dir"; mkdir "$p"; git -C "$p" init -q
+mkdir -p "$p/.git/forge-hooks/pre-push"
+refuses "refuses when forge-hooks/pre-push is a directory" "$install" "$p"
+check "a private-hook refusal copies no project files (preflight runs first)" test ! -e "$p/AGENTS.md"
+check "the git-private gate was not created inside the directory" test ! -e "$p/.git/forge-hooks/pre-push/pre-push"
 
 # rev-parse --git-common-dir finds an enclosing repo, so installing from a plain
 # subdirectory must not write into (or reconfigure) the enclosing repository.

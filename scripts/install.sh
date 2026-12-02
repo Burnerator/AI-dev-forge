@@ -129,6 +129,28 @@ for skill_dir in "$FORGE_DIR"/skills/*/; do
   fi
 done
 safe_parents "$TARGET/.claude/skills"
+# The git-private gate destination, checked here before any copy so a refusal
+# leaves the project untouched. Only when TARGET is its own worktree root (else
+# the private hook is skipped later anyway): forge-hooks must not be a symlink (a
+# redirect), and forge-hooks/pre-push must be neither a symlink nor a directory
+# (a directory would make the later `mv` drop the hook inside it, silently).
+if pf_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
+  [[ "$pf_common" != /* ]] && pf_common="$TARGET/$pf_common"
+  pf_top="$(git -C "$TARGET" rev-parse --show-toplevel 2>/dev/null || true)"
+  pf_top="$( [[ -n "$pf_top" ]] && cd "$pf_top" 2>/dev/null && pwd -P || printf '%s' "$pf_top" )"
+  if [[ "$pf_top" == "$TARGET" ]]; then
+    pf_fh="$pf_common/forge-hooks"
+    if [[ -L "$pf_fh" ]]; then
+      echo "ERROR: $pf_fh is a symlink; refusing to install the gate through it; nothing was installed." >&2; exit 1
+    fi
+    if [[ -e "$pf_fh" && ! -d "$pf_fh" ]]; then
+      echo "ERROR: $pf_fh exists and is not a directory; nothing was installed." >&2; exit 1
+    fi
+    if [[ -L "$pf_fh/pre-push" || -d "$pf_fh/pre-push" ]]; then
+      echo "ERROR: $pf_fh/pre-push is a symlink or a directory; refusing to install the gate there; nothing was installed." >&2; exit 1
+    fi
+  fi
+fi
 
 echo "Installing AI-dev-forge into $TARGET"
 
@@ -157,16 +179,17 @@ if hook_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; the
     echo "  enclosing repository is left untouched. Re-run the installer from the worktree root."
   else
     fh="$hook_common/forge-hooks"
-    # Preflight: never write the gate through a symlink (it could redirect the
-    # copy to an unrelated file, even without --force).
+    # Guard again at write time (the preflight above already refused these before
+    # any copy): never write the gate through a symlink, and never let pre-push be
+    # a directory, which would make the mv below drop the hook inside it.
     if [[ -L "$fh" ]]; then
       echo "ERROR: $fh is a symlink; refusing to install the gate through it." >&2; exit 1
     fi
     if [[ -e "$fh" && ! -d "$fh" ]]; then
       echo "ERROR: $fh exists and is not a directory; nothing was installed." >&2; exit 1
     fi
-    if [[ -L "$fh/pre-push" ]]; then
-      echo "ERROR: $fh/pre-push is a symlink; refusing to overwrite through it." >&2; exit 1
+    if [[ -L "$fh/pre-push" || -d "$fh/pre-push" ]]; then
+      echo "ERROR: $fh/pre-push is a symlink or a directory; refusing to install the gate there." >&2; exit 1
     fi
     echo "Gate hook (git-private, survives branch switches):"
     if [[ $DRY_RUN -eq 1 ]]; then

@@ -791,6 +791,29 @@ STUB
 chmod +x "$dedup_bin/gitleaks"
 check "the push with repeated LFS payloads succeeds (stub treats them clean)" env PATH="$dedup_bin:$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "each distinct (oid,path) LFS payload is scanned once, not once per occurrence" test "$(wc -l < "$dedup_count" | tr -d ' ')" = 2
+
+# A pointer introduced ONLY while resolving a merge, in a repo with no LFS filter
+# config and no .gitattributes: the uses_lfs heuristics (git log -G omits merge
+# diffs; attribute grep at the tip) do not see it, but the payload scan does. The
+# hook must still run git lfs pre-push (from the scan's inventory), or git would
+# publish the pointer with no payload uploaded. The fake git-lfs records its args.
+p="$tmp/push-lfs-mergeonly-upload"; new_project "$p"
+echo base > "$p/f"; git -C "$p" add f; git -C "$p" commit -qm base
+git -C "$p" switch -qc side; echo s > "$p/f"; git -C "$p" commit -qam side
+git -C "$p" switch -q main; echo m > "$p/f"; git -C "$p" commit -qam main
+git -C "$p" merge -q side >/dev/null 2>&1 || true # conflicts on f
+mo_payload="clean-merge-only-payload"
+mo_oid="$(printf '%s' "$mo_payload" | shasum -a 256 | cut -d' ' -f1)"; mo_size="${#mo_payload}"
+mo_d="$p/.git/lfs/objects/${mo_oid:0:2}/${mo_oid:2:2}"; mkdir -p "$mo_d"; printf '%s' "$mo_payload" > "$mo_d/$mo_oid"
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$mo_oid" "$mo_size" > "$p/data.bin"
+echo resolved > "$p/f"
+git -C "$p" add f data.bin; git -C "$p" commit -qm "merge: resolve f and add data.bin pointer"
+check "fixture: HEAD is a merge and data.bin is in neither parent" test -z "$(git -C "$p" grep -l 'git-lfs' HEAD^1 HEAD^2 -- data.bin 2>/dev/null)"
+check "fixture: no LFS attributes and no filter.lfs config" test ! -e "$p/.gitattributes" -a -z "$(git -C "$p" config --get-regexp '^filter\.lfs\.' || true)"
+: > "$lfsmark"
+check "a merge-only LFS pointer push succeeds" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+check "git lfs pre-push runs for a merge-only pointer with no attributes or config" grep -q "^pre-push origin" "$lfsmark"
+
 if command -v git-lfs >/dev/null 2>&1; then
   # A legacy git-media pointer inside a repo with real git-lfs installed. This
   # checks only that the hook's PARSER accepts the legacy syntax and blocks the

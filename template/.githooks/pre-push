@@ -47,6 +47,7 @@ fi
 
 worktrees=()
 lfs_tmp=()  # LFS staging dirs/files, removed by the cleanup trap even on interruption
+lfs_pointers_found=0  # set by scan_lfs_payloads; drives git lfs pre-push from the real pointer inventory
 cleanup() {
   local wt
   for wt in ${worktrees[@]+"${worktrees[@]}"}; do
@@ -196,6 +197,12 @@ scan_lfs_payloads() {
         state == 2 && /^ext-[0-9]+-[A-Za-z0-9_.-]+ sha256:[0-9a-f]{64}$/ { next }
         { if (state == 2 && $0 !~ /^[a-z0-9.-]+ /) state = 0 }' >"$blobmap"
   if [[ ! -s "$blobmap" ]]; then rm -f "$blobmap"; return 0; fi
+  # Pointers exist in the pushed history. Record it so git lfs pre-push runs from
+  # this authoritative inventory: the heuristic uses_lfs checks (git log -G, which
+  # omits merge diffs; attribute grep at the tips) can miss a pointer introduced
+  # only while resolving a merge, which would otherwise publish the pointer with
+  # no payload uploaded.
+  lfs_pointers_found=1
   if ! command -v gitleaks >/dev/null 2>&1; then
     rm -f "$blobmap"
     echo "pre-push: LFS payloads must be scanned but gitleaks is not installed; push aborted." >&2
@@ -351,8 +358,11 @@ chain_existing_hooks() {
       fi
     done
   fi
-  # Before any hook that could upload LFS content.
+  # Before any hook that could upload LFS content. The scan records whether it
+  # found any pointers; trust that inventory over the heuristic above, so a
+  # merge-only pointer still triggers git lfs pre-push below.
   [[ ${#shas[@]} -gt 0 ]] && scan_lfs_payloads
+  [[ $lfs_pointers_found -eq 1 ]] && uses_lfs=1
   if [[ -x "$legacy" ]]; then
     echo "pre-push: running the previous pre-push hook ($legacy)..."
     printf '%s\n' ${input_lines[@]+"${input_lines[@]}"} | "$legacy" "$@" || {
