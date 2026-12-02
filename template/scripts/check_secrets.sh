@@ -148,7 +148,7 @@ paths_file="$(mktemp)"
 trap 'rm -f "$paths_file"' EXIT
 # A failed git log must abort, never look like "no matches".
 # --root: show what the root commit adds, whatever log.showRoot says.
-git log ${scope[@]+"${scope[@]}"} --root -m --name-only -z --format= ${revs[@]+"${revs[@]}"} >"$paths_file" \
+git log ${scope[@]+"${scope[@]}"} --root --diff-merges=separate --name-only -z --format= ${revs[@]+"${revs[@]}"} >"$paths_file" \
   || { echo "ERROR: git log failed" >&2; exit 1; }
 env_count=0
 while IFS= read -r -d '' path; do
@@ -171,12 +171,15 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   echo "ERROR: gitleaks not installed (https://github.com/gitleaks/gitleaks#installing). Refusing to continue." >&2
   exit 1
 fi
-# -m: include merge diffs (default gitleaks log options skip them).
+# --diff-merges=separate: include merge diffs (default gitleaks log options skip
+# them) in the per-parent format, explicitly, so a local log.diffMerges setting
+# (e.g. off) cannot silently drop merge-resolution content from the scan; -m
+# alone would honour that config.
 # --text: include the contents of files git classifies as binary.
 # Built without stray spaces: gitleaks splits this string, and an empty word
 # becomes an empty pathspec that makes git log scan nothing.
 # --no-textconv/--no-ext-diff: scan the stored bytes, never a diff driver's view.
-log_words=(${scope[@]+"${scope[@]}"} --root -m --text --no-textconv --no-ext-diff ${revs[@]+"${revs[@]}"})
+log_words=(${scope[@]+"${scope[@]}"} --root --diff-merges=separate --text --no-textconv --no-ext-diff ${revs[@]+"${revs[@]}"})
 log_opts="${log_words[*]}"
 report="$(mktemp)"
 trap 'rm -f "$paths_file" "$report"' EXIT

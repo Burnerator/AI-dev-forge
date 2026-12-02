@@ -144,11 +144,44 @@ done
 # installer to update it after accepting a new forge version.
 if hook_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
   [[ "$hook_common" != /* ]] && hook_common="$TARGET/$hook_common"
-  echo "Gate hook (git-private, survives branch switches):"
-  run mkdir -p "$hook_common/forge-hooks"
-  run cp "$FORGE_DIR/template/.githooks/pre-push" "$hook_common/forge-hooks/pre-push"
-  run chmod +x "$hook_common/forge-hooks/pre-push"
-  echo "  write   ${hook_common#"$TARGET"/}/forge-hooks/pre-push"
+  # Only install the private hook when TARGET is the root of its own worktree.
+  # rev-parse discovers an enclosing repository, so installing from a plain
+  # subdirectory would otherwise write into the enclosing repo's git dir and
+  # print setup commands that reconfigure it.
+  top="$(git -C "$TARGET" rev-parse --show-toplevel 2>/dev/null || true)"
+  top="$( [[ -n "$top" ]] && cd "$top" 2>/dev/null && pwd -P || printf '%s' "$top" )"
+  if [[ "$top" != "$TARGET" ]]; then
+    echo
+    echo "WARNING: $TARGET is not the root of a git worktree (it sits inside"
+    echo "  ${top:-another repository}). The git-private gate hook was NOT installed, so the"
+    echo "  enclosing repository is left untouched. Re-run the installer from the worktree root."
+  else
+    fh="$hook_common/forge-hooks"
+    # Preflight: never write the gate through a symlink (it could redirect the
+    # copy to an unrelated file, even without --force).
+    if [[ -L "$fh" ]]; then
+      echo "ERROR: $fh is a symlink; refusing to install the gate through it." >&2; exit 1
+    fi
+    if [[ -e "$fh" && ! -d "$fh" ]]; then
+      echo "ERROR: $fh exists and is not a directory; nothing was installed." >&2; exit 1
+    fi
+    if [[ -L "$fh/pre-push" ]]; then
+      echo "ERROR: $fh/pre-push is a symlink; refusing to overwrite through it." >&2; exit 1
+    fi
+    echo "Gate hook (git-private, survives branch switches):"
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "  [dry-run] install the gate at $fh/pre-push"
+    else
+      mkdir -p "$fh"
+      # Write to a temp file in the same directory, then rename: the active hook
+      # is replaced atomically and is never a half-written file.
+      pp_tmp="$(mktemp "$fh/pre-push.XXXXXX")" || exit 1
+      cp "$FORGE_DIR/template/.githooks/pre-push" "$pp_tmp"
+      chmod 0755 "$pp_tmp"
+      mv -f "$pp_tmp" "$fh/pre-push"
+      echo "  write   ${fh#"$TARGET"/}/pre-push"
+    fi
+  fi
 fi
 
 echo "Skills (.agents/skills):"

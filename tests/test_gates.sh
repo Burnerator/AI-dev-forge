@@ -105,6 +105,28 @@ check "fixture: HEAD is a merge commit with two parents" test "$(git -C "$p" rev
 check "fixture: the token is not in either parent" test -z "$(git -C "$p" grep -l ghp_ HEAD^1 HEAD^2 -- f)"
 rejects "finds a secret that only exists in a merge commit, and names that commit" "^  $(git -C "$p" rev-parse --short=12 HEAD)$" secrets "$p"
 
+# log.diffMerges=off turns off merge diffs for -m; the scans pass
+# --diff-merges=separate explicitly, so content introduced only while resolving a
+# merge is still scanned. With plain -m this config would hide it.
+p="$tmp/merge-diffmerges-off"; new_project "$p"
+git -C "$p" config log.diffMerges off
+echo a > "$p/f"; git -C "$p" add f; git -C "$p" commit -qm a
+git -C "$p" switch -qc side; echo b > "$p/f"; git -C "$p" commit -qam b
+git -C "$p" switch -q main; echo c > "$p/f"; git -C "$p" commit -qam c
+git -C "$p" merge -q side >/dev/null 2>&1 || true
+printf 'resolved\ntoken = "%s"\n' "$(fake_token)" > "$p/f"
+git -C "$p" add f; git -C "$p" commit -qm "merge side with a secret"
+rejects "finds a merge-only secret even when log.diffMerges disables merge diffs" "$LEAK" secrets "$p"
+p="$tmp/merge-env-diffmerges-off"; new_project "$p"
+git -C "$p" config log.diffMerges off
+echo a > "$p/f"; git -C "$p" add f; git -C "$p" commit -qm a
+git -C "$p" switch -qc side2; echo b > "$p/f"; git -C "$p" commit -qam b
+git -C "$p" switch -q main; echo c > "$p/f"; git -C "$p" commit -qam c
+git -C "$p" merge -q side2 >/dev/null 2>&1 || true
+printf 'resolved\n' > "$p/f"; printf 'SECRET=x\n' > "$p/.env" # a prohibited filename, only in the merge
+git -C "$p" add f .env; git -C "$p" commit -qm "merge side2 with a .env"
+rejects "finds a merge-only .env even when log.diffMerges disables merge diffs" "$ENV" secrets "$p"
+
 p="$tmp/envroot"; new_project "$p"
 echo "X=1" > "$p/.env.local"; git -C "$p" add -f .env.local; git -C "$p" commit -qm env
 rejects "finds .env.local at the root" "$ENV" secrets "$p"
@@ -749,6 +771,26 @@ for style in ext legacy crlf gitmedia; do
   rejects "scans the payload of an LFS pointer with $style syntax" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
   check "nothing reached the remote ($style pointer)" no_remote_ref "$p.remote.git" refs/heads/main
 done
+
+# The same payload at the same path recurs across commits; the scan must stage
+# and run gitleaks once per distinct (oid, path), not once per occurrence. The
+# pushed range has data.bin as X, then Y, then X again: two distinct payloads, so
+# two scans, not three. A stub gitleaks counts its payload-dir invocations.
+p="$tmp/push-lfs-dedup"; new_project "$p"
+lfs_object "$p" "data.bin" "PAYLOAD-X-fixed" canonical
+lfs_object "$p" "data.bin" "PAYLOAD-Y-fixed" canonical
+lfs_object "$p" "data.bin" "PAYLOAD-X-fixed" canonical # same bytes as the first -> same oid
+dedup_count="$tmp/lfs-dedup-count"; : > "$dedup_count"
+dedup_bin="$tmp/dedupstub"; mkdir -p "$dedup_bin"; dedup_real="$(command -v gitleaks)"
+cat > "$dedup_bin/gitleaks" <<STUB
+#!/usr/bin/env bash
+isdir=0; for a in "\$@"; do [[ "\$a" == dir ]] && isdir=1; done
+if [[ "\$isdir" == 1 && "\$PWD" == */prepush-lfs.* ]]; then echo x >> "$dedup_count"; exit 0; fi
+exec "$dedup_real" "\$@"
+STUB
+chmod +x "$dedup_bin/gitleaks"
+check "the push with repeated LFS payloads succeeds (stub treats them clean)" env PATH="$dedup_bin:$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+check "each distinct (oid,path) LFS payload is scanned once, not once per occurrence" test "$(wc -l < "$dedup_count" | tr -d ' ')" = 2
 if command -v git-lfs >/dev/null 2>&1; then
   # A legacy git-media pointer inside a repo with real git-lfs installed. This
   # checks only that the hook's PARSER accepts the legacy syntax and blocks the

@@ -250,12 +250,21 @@ scan_lfs_payloads() {
   # against is the real repository-relative path (root-anchored path rules in a
   # pinned .gitleaks.toml apply, not just suffix ones) with no staging prefix,
   # and two payloads at the same path never overwrite each other.
-  local dstsha path expect=0 d
+  # Deduplicate by (LFS object id, repository path): the same payload at the same
+  # path recurs across commits and merge parents in the enumeration, and each copy
+  # would otherwise be staged and scanned again. The oid is a fixed 64-hex string,
+  # so "$oid$path" is an unambiguous key for any path (spaces, tabs included).
+  local dstsha path expect=0 d key k dup
+  local -a seen_keys=()
   for tok in ${enum_toks[@]+"${enum_toks[@]}"}; do
     if [[ $expect -eq 1 ]]; then
       expect=0; path="$tok"
       oid="$(awk -v b="$dstsha" '$1 == b { print $2; exit }' "$blobmap")"
       [[ -n "$oid" ]] || continue
+      key="$oid$path"; dup=0
+      for k in ${seen_keys[@]+"${seen_keys[@]}"}; do [[ "$k" == "$key" ]] && { dup=1; break; }; done
+      [[ $dup -eq 1 ]] && continue
+      seen_keys+=("$key")
       obj="$storage/objects/${oid:0:2}/${oid:2:2}/$oid"
       if [[ ! -f "$obj" ]]; then printf '%s\n' "$oid" >>"$missing_file"; continue; fi
       d="$(mktemp -d "${TMPDIR:-/tmp}/prepush-lfs.XXXXXX")" || exit 1

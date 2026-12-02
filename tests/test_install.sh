@@ -55,6 +55,28 @@ printf '#!/bin/sh\n# mine\nexit 0\n' > "$p/.githooks/pre-push"; chmod +x "$p/.gi
 "$install" "$p" >/dev/null
 check "a kept worktree hook does not change the git-private gate" cmp -s "$forge/template/.githooks/pre-push" "$p/.git/forge-hooks/pre-push"
 
+# The git-private install must never write the gate through a symlink.
+out_dir="$tmp/hook-outside"; mkdir -p "$out_dir"; echo "sentinel" > "$out_dir/evil"
+p="$tmp/forge-hooks-dirlink"; mkdir "$p"; git -C "$p" init -q
+ln -s "$out_dir" "$p/.git/forge-hooks" # the whole hooks dir is a symlink out of the repo
+refuses "refuses to install the gate through a symlinked forge-hooks dir" "$install" "$p"
+check "nothing written through the forge-hooks dir symlink" test "$(ls "$out_dir")" = evil
+p="$tmp/forge-hooks-filelink"; mkdir "$p"; git -C "$p" init -q
+mkdir -p "$p/.git/forge-hooks"; ln -s "$out_dir/evil" "$p/.git/forge-hooks/pre-push" # the hook file is a symlink
+refuses "refuses to install the gate through a symlinked pre-push" "$install" "$p"
+check "the symlinked pre-push target is untouched" test "$(cat "$out_dir/evil")" = sentinel
+
+# rev-parse --git-common-dir finds an enclosing repo, so installing from a plain
+# subdirectory must not write into (or reconfigure) the enclosing repository.
+p="$tmp/enclosing"; mkdir "$p"; git -C "$p" init -q
+"$install" "$p" >/dev/null
+enc_before="$(shasum "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)"
+mkdir -p "$p/sub"
+out="$("$install" "$p/sub")"
+check "warns that a subdirectory is not a worktree root" grep -q "not the root of a git worktree" <<<"$out"
+check "no git-private gate is created for the subdirectory" test ! -e "$p/sub/.git"
+check "the enclosing repository's gate is untouched" test "$(shasum "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)" = "$enc_before"
+
 echo "warns about hooks that core.hooksPath would switch off"
 p="$tmp/other-hooks"; mkdir -p "$p"; git -C "$p" init -q
 printf '#!/bin/sh\nexit 0\n' > "$p/.git/hooks/pre-commit"; chmod +x "$p/.git/hooks/pre-commit"
