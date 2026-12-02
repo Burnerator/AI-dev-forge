@@ -339,6 +339,11 @@ rejects "CI's ref-name scan fails on a token in a branch name" \
 check "CI's ref-name scan passes a clean branch name" run_ci_refscan "$p" "feature/clean"
 ci_out="$(run_ci_refscan "$p" "$ci_tok" 2>&1 || true)"
 check "CI's ref-name scan does not echo the token" test -z "$(grep -F "$ci_tok" <<<"$ci_out")"
+# The forge's OWN CI (.github/workflows/ci.yml) must scan ref names too, not only
+# the template it ships; otherwise a token in a branch name pushed to this repo
+# gets green checks (the local hook still catches it, but CI is the backstop).
+check "the forge's own CI scans the pushed ref name" \
+  grep -q 'check_secrets.sh --refs-file' "$forge/.github/workflows/ci.yml"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
@@ -579,6 +584,20 @@ echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "
 check "push in an LFS repository" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "git lfs pre-push ran with the remote and the refs" grep -q "^pre-push origin" "$lfsmark"
 check "git lfs pre-push received the pushed refs" grep -q "refs/heads/main $(git -C "$p" rev-parse main)" "$lfsmark"
+# A pointer introduced only while RESOLVING A MERGE, with no LFS attribute at the
+# tip, must still trigger the upload: the detection searches per-parent merge
+# diffs (--diff-merges=separate), not just linear history. A clean HOME keeps a
+# globally-configured filter.lfs.* from making the detection pass trivially.
+p="$tmp/push-lfs-merge"; new_project "$p"
+git -C "$p" switch -qc feat; echo f > "$p/f"; git -C "$p" add f; git -C "$p" commit -qm "feat side"
+git -C "$p" switch -q main; echo m > "$p/m"; git -C "$p" add m; git -C "$p" commit -qm "main side"
+git -C "$p" merge -q --no-ff --no-commit feat || true
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 13\n' 0 > "$p/big.bin"
+git -C "$p" add big.bin; git -C "$p" commit -qm "merge feat; pointer added only in the merge"
+lfsmerge_home="$tmp/lfsmerge-home"; mkdir -p "$lfsmerge_home"; rm -f "$lfsmark"
+check "push with a merge-only LFS pointer (no tip attribute)" \
+  env HOME="$lfsmerge_home" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+check "git lfs pre-push ran for the merge-only pointer" grep -q "^pre-push origin" "$lfsmark"
 p="$tmp/push-lfs-missing"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
 nolfs="$tmp/nolfs"; mkdir -p "$nolfs"; for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nolfs/$t"; done

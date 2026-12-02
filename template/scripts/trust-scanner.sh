@@ -167,10 +167,17 @@ if [[ "$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')" != "100755"
   echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable." >&2
   exit 1
 fi
-# Unique, order kept.
+# Unique, order kept. Compare whole array elements, never a search in their
+# space-joined concatenation: a path containing spaces could otherwise make a
+# distinct file (e.g. a policy file) look already present and drop it from the
+# review shown before pinning.
 uniq_files=()
 for f in "${files[@]}"; do
-  [[ " ${uniq_files[*]-} " == *" $f "* ]] || uniq_files+=("$f")
+  dup=0
+  for u in ${uniq_files[@]+"${uniq_files[@]}"}; do
+    [[ "$u" == "$f" ]] && { dup=1; break; }
+  done
+  [[ $dup -eq 0 ]] && uniq_files+=("$f")
 done
 files=("${uniq_files[@]}")
 if [[ -n "$old" ]] && git cat-file -e "${old}^{commit}" 2>/dev/null; then

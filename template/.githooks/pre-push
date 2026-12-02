@@ -224,10 +224,14 @@ chain_existing_hooks() {
     # The whole pushed history: tracking refs say what the fetch URL has, not
     # what the push destination (possibly a different pushurl) has. -1 stops at
     # the first match, so this stays cheap when LFS is in use.
-    if [[ -n "$(git -C "$repo_root" log --format=%H -1 -G 'filter=lfs' "${shas[@]}" -- .gitattributes '*/.gitattributes' 2>/dev/null)" ]] \
-      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://git-lfs.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
-      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://hawser.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
-      || [[ -n "$(git -C "$repo_root" log --format=%H -1 -G '^version https://git-media.io/v/2' "${shas[@]}" 2>/dev/null)" ]]; then
+    # --diff-merges=separate: a default `git log -G` shows merge commits with no
+    # diff, so a pointer (or attribute) introduced only while resolving a merge
+    # would be missed, leaving uses_lfs=0 and its payload unuploaded. Search the
+    # per-parent merge diffs too.
+    if [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G 'filter=lfs' "${shas[@]}" -- .gitattributes '*/.gitattributes' 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://git-lfs.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://hawser.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://git-media.io/v/2' "${shas[@]}" 2>/dev/null)" ]]; then
       uses_lfs=1
     fi
     for tip in "${shas[@]}"; do # attributes present at a tip, even if already on a remote
