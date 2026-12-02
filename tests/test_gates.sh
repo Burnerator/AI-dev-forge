@@ -240,7 +240,15 @@ rejects "rejects a tag passed explicitly (CI tag push) with a personal tagger" "
 p="$tmp/msg-secret"; new_project "$p"
 echo x > "$p/x"; git -C "$p" add x
 git -C "$p" commit -qm "deploy with token $(fake_token)"
-rejects "finds a secret that only exists in a commit message" "commit messages contain [0-9]+ secret" secrets "$p"
+rejects "finds a secret that only exists in a commit message" "commit messages or author/committer names contain [0-9]+ secret" secrets "$p"
+
+# A known-format token in the author/committer display NAME is published in the
+# commit object; the identity check only reads emails, so the metadata scan must
+# cover the name too.
+p="$tmp/name-secret"; new_project "$p"
+git -C "$p" -c user.name="deploy $(fake_token)" -c user.email="1+test@users.noreply.github.com" \
+  commit -q --allow-empty -m "ordinary message"
+rejects "finds a known-format secret in the commit author name" "author/committer names contain" secrets "$p"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
@@ -868,15 +876,26 @@ rejects "a working-tree .gitleaksignore cannot suppress an LFS payload finding" 
 # SOURCE be chosen from outside. When no reviewed .gitleaks.toml is pinned, the
 # hook still passes an explicit --config (built-in rules) and strips
 # GITLEAKS_CONFIG/_TOML from the environment, so a permissive config injected
-# through that env var cannot turn the payload scan into a no-op. (A policy
-# staged AS the payload, i.e. a .gitleaks.toml payload, is a non-issue: gitleaks'
-# built-in allowlist never scans a file named .gitleaks.toml, and each payload is
-# staged alone, so it can neither suppress a sibling nor reveal itself.)
+# through that env var cannot turn the payload scan into a no-op. (A secret inside
+# a payload whose path gitleaks exempts by default, e.g. one named .gitleaks.toml,
+# is caught by the raw-bytes stdin pass — see the exempt-path test below.)
 p="$tmp/push-lfs-envcfg"; new_project "$p"
 lfs_object "$p" "data.txt" "token = \"$(fake_token)\"" canonical
 permissive="$tmp/permissive-gitleaks.toml"; printf '[allowlist]\nregexes = ['\''.'\'']\n' > "$permissive"
 rejects "a GITLEAKS_CONFIG env override cannot disarm the LFS payload scan" "LFS payload\\(s\\) contain secrets" env GITLEAKS_CONFIG="$permissive" GITLEAKS_CONFIG_TOML="$permissive" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
 check "nothing reached the remote (env config override)" no_remote_ref "$p.remote.git" refs/heads/main
+
+# A secret inside an LFS payload whose repository path is exempt by gitleaks'
+# default allowlist (literally .gitleaks.toml) must still be caught. The payload
+# is added then removed, so the working tree tip has no policy file (the TOML
+# check is skipped) but the payload stays in the pushed history. The dir pass is
+# path-allowlisted; the raw-bytes stdin pass catches it.
+p="$tmp/push-lfs-exemptpath"; new_project "$p"
+lfs_object "$p" ".gitleaks.toml" "token = \"$(fake_token)\"" canonical
+git -C "$p" rm -q .gitleaks.toml
+git -C "$p" commit -qm "remove the policy-named payload from the tip"
+rejects "a secret in an LFS payload named .gitleaks.toml is caught (path allowlist neutralized)" "LFS payload\\(s\\) contain secrets" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+check "nothing reached the remote (.gitleaks.toml payload)" no_remote_ref "$p.remote.git" refs/heads/main
 
 # A raw LFS payload is copied to a temp dir before it is scanned. If the push is
 # interrupted (Ctrl-C, a kill) while a payload is staged, that copy of the
@@ -935,7 +954,7 @@ check "nothing reached the remote (allow marker in LFS)" no_remote_ref "$p.remot
 p="$tmp/push-msg"; new_project "$p"
 bootstrap_push "$p" main
 echo y > "$p/y"; git -C "$p" add y; git -C "$p" commit -qm "token $(fake_token)"
-rejects "blocks a push whose only secret is in a commit message" "commit messages contain" git -C "$p" push origin main
+rejects "blocks a push whose only secret is in a commit message" "commit messages or author/committer names contain" git -C "$p" push origin main
 check "the commit did not reach the remote" test "$(git -C "$p.remote.git" rev-parse main)" != "$(git -C "$p" rev-parse main)"
 
 p="$tmp/push-tag"; new_project "$p"

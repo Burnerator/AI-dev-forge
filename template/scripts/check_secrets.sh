@@ -216,19 +216,22 @@ elif [[ $gl_status -eq 3 ]]; then
   fail=1
 fi
 
-echo "==> commit messages"
-# gitleaks reads patches, not commit messages, so scan the messages separately.
+echo "==> commit messages and author/committer names"
+# gitleaks reads patches, not commit metadata, so scan it separately: the message
+# body AND the author/committer display names (the identity check below only sees
+# emails, so a token in a name would otherwise be published in the commit object
+# and never scanned).
 msg_status=0
-git log ${scope[@]+"${scope[@]}"} --format='%B%x00' ${revs[@]+"${revs[@]}"} \
+git log ${scope[@]+"${scope[@]}"} --format='%an%x00%cn%x00%B%x00' ${revs[@]+"${revs[@]}"} \
   | gitleaks stdin ${gl_config[@]+"${gl_config[@]}"} --redact --no-banner --no-color --exit-code 3 --ignore-gitleaks-allow \
     --report-format json --report-path "$report" >/dev/null 2>&1 || msg_status=$?
 if [[ $msg_status -eq 3 ]]; then
-  echo "ERROR: commit messages contain $(grep -c '"RuleID"' "$report" || true) secret(s) (not shown)." >&2
-  echo "Inspect locally: git log --format='%h %s' | gitleaks stdin -v" >&2
-  echo "Fix: revoke the key at the provider first, then reword the commit." >&2
+  echo "ERROR: commit messages or author/committer names contain $(grep -c '"RuleID"' "$report" || true) secret(s) (not shown)." >&2
+  echo "Inspect locally: git log --format='%h %an %cn %s' | gitleaks stdin -v" >&2
+  echo "Fix: revoke the key at the provider first, then reword the commit or fix the identity." >&2
   fail=1
 elif [[ $msg_status -ne 0 ]]; then
-  echo "ERROR: gitleaks failed on commit messages (exit $msg_status); the scan cannot be trusted." >&2
+  echo "ERROR: gitleaks failed on commit metadata (exit $msg_status); the scan cannot be trusted." >&2
   fail=1
 fi
 

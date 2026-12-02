@@ -174,7 +174,7 @@ done
 # Fails closed: a payload that is not available locally cannot be inspected.
 trusted_wt=""
 scan_lfs_payloads() {
-  local common storage oid obj st cfg=() count=0 secret=0
+  local common storage oid obj st st2 cfg=() count=0 secret=0
   common="$(git -C "$repo_root" rev-parse --git-common-dir)"
   [[ "$common" != /* ]] && common="$repo_root/$common"
   storage="$(git -C "$repo_root" config --get lfs.storage || true)"
@@ -283,16 +283,21 @@ scan_lfs_payloads() {
       ( cd "$d" && env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir ${cfg[@]+"${cfg[@]}"} \
         --no-banner --no-color --redact --exit-code 3 --ignore-gitleaks-allow \
         --gitleaks-ignore-path "$ignore_file" . ) >/dev/null 2>&1 || st=$?
+      # Second pass over the raw bytes via stdin: with no filename, gitleaks'
+      # path allowlists do not apply, so a secret in a payload whose repository
+      # path is exempt by default (for example one literally named .gitleaks.toml)
+      # is still caught. The dir pass above keeps path-scoped rules at the real path.
+      st2=0
+      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks stdin ${cfg[@]+"${cfg[@]}"} \
+        --no-banner --no-color --redact --exit-code 3 --ignore-gitleaks-allow <"$obj" >/dev/null 2>&1 || st2=$?
       rm -rf "$d"
       count=$((count + 1))
-      case $st in
-        0) ;;
-        3) secret=1; break ;;
-        *)
-          rm -f "$blobmap" "$ignore_file" "$missing_file"
-          echo "pre-push: gitleaks failed on an LFS payload (exit $st); push aborted." >&2
-          exit 1 ;;
-      esac
+      if [[ $st -eq 3 || $st2 -eq 3 ]]; then secret=1; break; fi
+      if [[ ( $st -ne 0 && $st -ne 3 ) || ( $st2 -ne 0 && $st2 -ne 3 ) ]]; then
+        rm -f "$blobmap" "$ignore_file" "$missing_file"
+        echo "pre-push: gitleaks failed on an LFS payload (exit $st/$st2); push aborted." >&2
+        exit 1
+      fi
       continue
     fi
     if [[ "$tok" == :* ]]; then dstsha="$(printf '%s' "$tok" | awk '{print $4}')"; expect=1; fi
