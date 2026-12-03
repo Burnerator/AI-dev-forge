@@ -56,21 +56,22 @@ before="$(cat "$p/.gitattributes")"
 check "a second install does not change .gitattributes" test "$before" = "$(cat "$p/.gitattributes")"
 check "the managed block appears exactly once" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
 
-echo ".gitattributes repairs an incomplete or stale managed block"
-# A partial write or a hand-deleted rule must not leave the file unprotected while
-# a reinstall reports it already present: the installer validates the WHOLE block
-# and repairs an incomplete one atomically.
-p="$tmp/ga-partial"; mkdir "$p"
+echo ".gitattributes repairs a stale block but preserves an incomplete one"
+# An INCOMPLETE block (start marker, no closing marker) must NOT be auto-stripped
+# to end of file: a user's own rules below a block whose end marker was lost would
+# be destroyed. The installer leaves the file untouched and warns to fix the marker.
+p="$tmp/ga-incomplete"; mkdir "$p"
 "$install" "$p" >/dev/null
-# Drop the end marker and the pre-push rule: a block with no LF protection.
-grep -v '^# <<< AI-dev-forge' "$p/.gitattributes" | grep -v 'pre-push' > "$p/.gitattributes.x" && mv "$p/.gitattributes.x" "$p/.gitattributes"
+printf '*.myext text\n' >> "$p/.gitattributes" # a project rule BELOW the managed block
+grep -v '^# <<< AI-dev-forge' "$p/.gitattributes" > "$p/.gitattributes.x" && mv "$p/.gitattributes.x" "$p/.gitattributes"
 check "fixture: the block is now incomplete (no end marker)" test -z "$(grep -F '# <<< AI-dev-forge' "$p/.gitattributes")"
+before="$(cat "$p/.gitattributes")"
 out="$("$install" "$p")"
-check "a reinstall repairs an incomplete block (not 'already present')" grep -q 'repaired the forge LF managed block' <<<"$out"
-check "the end marker is restored" grep -qF '# <<< AI-dev-forge <<<' "$p/.gitattributes"
-check "the pre-push LF rule is restored" grep -q '^/.githooks/pre-push .*eol=lf' "$p/.gitattributes"
-check "exactly one managed block after repair" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
-# A stale block (old, broad *.sh rule) is brought up to the current scoped rules.
+check "an incomplete block is reported, not silently 'already present'" test -z "$(grep 'already present' <<<"$out")"
+check "warns about the start marker with no closing line" grep -q 'start marker with no closing' <<<"$out"
+check "the project's own rule below the damaged block is preserved" grep -q '^\*\.myext text$' "$p/.gitattributes"
+check "an incomplete block is not stripped to EOF (file unchanged)" test "$before" = "$(cat "$p/.gitattributes")"
+# A stale COMPLETE block (old, broad *.sh rule) is brought up to the scoped rules.
 p="$tmp/ga-stale"; mkdir "$p"
 printf '%s\n' '# user rule' '*.md text' \
   '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
@@ -81,6 +82,16 @@ check "a reinstall brings a stale managed block up to date" grep -q 'repaired th
 check "the stale broad *.sh rule is gone after the upgrade" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
 check "scoped forge rules are present after the upgrade" grep -q '^/scripts/trust-scanner.sh .*eol=lf' "$p/.gitattributes"
 check "the user's own lines survive the repair" grep -q '^\*\.md text$' "$p/.gitattributes"
+check "exactly one managed block after repair" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
+# A stale block saved with CRLF line endings: the markers still match (CR-tolerant),
+# so the old block is replaced, not duplicated, and the old broad rule is removed.
+p="$tmp/ga-crlf"; mkdir "$p"; git -C "$p" init -q
+printf '# user\r\n*.md text\r\n# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>\r\n*.sh text eol=lf\r\n# <<< AI-dev-forge <<<\r\n' > "$p/.gitattributes"
+out="$("$install" "$p")"
+check "a CRLF stale block is recognized and repaired" grep -q 'repaired the forge LF managed block' <<<"$out"
+check "exactly one managed block after a CRLF repair" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
+check "the old broad *.sh rule is gone after a CRLF repair" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
+check "a foreign *.sh is not forced to LF after the CRLF repair (effective attr)" test "$(git -C "$p" check-attr eol -- other.sh | sed 's/.*eol: //')" = unspecified
 
 echo ".gitattributes rules are scoped to the forge's files, conflicts reported"
 p="$tmp/ga-scope"; mkdir "$p"; git -C "$p" init -q

@@ -992,6 +992,21 @@ git -C "$p" config core.fileMode true
 rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
 git -C "$p" config core.fileMode false
 check "accepts a 100644 scanner when core.fileMode is false" trust "$p" --yes HEAD
+# Accepting the 100644 pin is not enough: the hook must still RUN that scanner. On
+# a POSIX filesystem git materializes a 100644 blob without +x, so a direct
+# ./scripts/check_secrets.sh would fail — the hook invokes it via bash instead.
+# Prove it: a clean push must pass and a synthetic-secret push must be rejected,
+# both with the 100644 scanner pinned.
+trust "$p" --yes HEAD >/dev/null
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change with a 100644 scanner"
+check "a clean push runs the 100644 scanner (invoked via bash, not +x)" git -C "$p" push -q origin feature
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret with a 100644 scanner"
+rejects "the 100644 scanner still rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (100644 scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
 
 echo "line endings and versioned symlinks (cross-platform)"
 # The gate's temporary checkout forces core.autocrlf=false and core.eol=lf, so a

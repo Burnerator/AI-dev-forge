@@ -110,40 +110,58 @@ GA_END="# <<< AI-dev-forge <<<"
 # whose EFFECTIVE attribute the installer verifies after merging.
 GA_FILES=(scripts/check.sh scripts/check_secrets.sh scripts/trust-scanner.sh .githooks/pre-push)
 
-# ga_strip_block <file>: print <file> with any managed block removed (from the
-# first GA_START line through the next GA_END line, inclusive). A block with no
-# closing GA_END — a partial write or a hand-deleted end marker — is stripped to
-# end of file, so repair below replaces it wholesale.
+# Marker matching tolerates a trailing CR: a .gitattributes saved with CRLF line
+# endings (common on Windows) would otherwise keep a '\r' on every line, so the
+# literal marker comparison would miss an existing block and append a second one,
+# leaving a stale rule (e.g. an old broad `*.sh`) in force.
+
+# ga_strip_block <file>: print <file> with a COMPLETE managed block removed (from
+# the GA_START line through the next GA_END line, inclusive). Markers are matched
+# CR-tolerantly; user lines are printed verbatim. A block with no closing GA_END
+# is NOT stripped (the caller never calls this for one), so user rules below a
+# dangling marker are never lost.
 ga_strip_block() {
   awk -v s="$GA_START" -v e="$GA_END" '
-    $0 == s { inblock = 1; next }
-    inblock && $0 == e { inblock = 0; next }
+    function norm(x) { sub(/\r$/, "", x); return x }
+    norm($0) == s { inblock = 1; next }
+    inblock && norm($0) == e { inblock = 0; next }
     inblock { next }
     { print }
   ' "$1"
 }
-# ga_block_is_current <file> <src>: true only when <file> contains a COMPLETE
-# managed block (GA_START ... GA_END) byte-identical to <src>. A partial block
-# (start present, no end) or one whose rules drift from <src> is NOT current, so
-# the caller repairs it instead of reporting "already present".
-ga_block_is_current() {
-  local cur
-  cur="$(awk -v s="$GA_START" -v e="$GA_END" '
-    $0 == s { inblock = 1 }
-    inblock { print }
-    inblock && $0 == e { exit }
-  ' "$1")"
-  [[ -n "$cur" && "$cur" == *"$GA_END" ]] || return 1
-  [[ "$cur" == "$(cat "$2")" ]]
+# ga_block_state <file> <src>: classify the managed block in <file> against the
+# canonical <src>, printing one of:
+#   absent     — no GA_START marker
+#   incomplete — a GA_START with no following GA_END (partial write / hand-edit)
+#   stale      — a complete block whose contents differ from <src>
+#   current    — a complete block byte-identical to <src> (CR ignored)
+ga_block_state() {
+  awk -v s="$GA_START" -v e="$GA_END" -v srcfile="$2" '
+    function norm(x) { sub(/\r$/, "", x); return x }
+    BEGIN { while ((getline l < srcfile) > 0) want = want norm(l) "\n" }
+    {
+      line = norm($0)
+      if (!started && line == s) { started = 1; got = line "\n"; next }
+      if (started && !ended)     { got = got line "\n"; if (line == e) ended = 1 }
+    }
+    END {
+      if (!started) { print "absent" }
+      else if (!ended) { print "incomplete" }
+      else if (got == want) { print "current" }
+      else { print "stale" }
+    }
+  ' "$1"
 }
 # merge_gitattributes: ensure the forge's LF rules are present in the target's
 # .gitattributes WITHOUT overwriting any existing attributes. The gate is shell,
 # so these LF rules are what keep a Windows checkout (core.autocrlf=true) from
 # rewriting the scripts and hooks to CRLF and silently breaking it. The rules sit
-# in a marked block: a complete, current block is left untouched; an incomplete or
-# stale one is repaired atomically (strip it, re-append the canonical block, write
-# via a temp file and rename), so a partial write or a hand-removed rule can no
-# longer leave the file unprotected while a reinstall reports it already present.
+# in a marked block. A complete block that drifts from the canonical one (a stale
+# or hand-edited rule) is repaired atomically (strip exactly the block, re-append
+# the canonical one, write via a temp file and rename). An INCOMPLETE block (a
+# start marker with no closing marker) is NOT auto-repaired: its extent cannot be
+# told from the user's own rules below it, so stripping would risk deleting them —
+# the file is left untouched and a warning asks to fix the marker.
 merge_gitattributes() {
   local dest="$TARGET/.gitattributes" src="$FORGE_DIR/template/.gitattributes"
   file_slot "$dest"
@@ -155,14 +173,24 @@ merge_gitattributes() {
     fi
     run rm -f "$dest"
   fi
-  if [[ -f "$dest" ]] && ga_block_is_current "$dest" "$src"; then
-    echo "  ok      .gitattributes (forge LF rules already present)"
-    return
-  fi
-  local has_marker=0
-  [[ -f "$dest" ]] && grep -qF "$GA_START" "$dest" 2>/dev/null && has_marker=1
+  local state=absent
+  [[ -f "$dest" ]] && state="$(ga_block_state "$dest" "$src")"
+  case "$state" in
+    current)
+      echo "  ok      .gitattributes (forge LF rules already present)"
+      return ;;
+    incomplete)
+      # Fix: do NOT strip to end of file. The user may have added their own rules
+      # below a block whose closing marker was lost; deleting to EOF would destroy
+      # them. Preserve the file and ask the user to restore or remove the markers.
+      echo "  warn    .gitattributes has an AI-dev-forge start marker with no closing"
+      echo "          '$GA_END' line (a partial write or a hand-edit). The LF policy is"
+      echo "          NOT guaranteed, but nothing was changed, so your own rules are"
+      echo "          untouched. Restore or remove the markers and re-run the installer."
+      return ;;
+  esac
   if [[ $DRY_RUN -eq 1 ]]; then
-    if [[ $has_marker -eq 1 ]]; then echo "  [dry-run] repair the forge LF managed block in .gitattributes"
+    if [[ "$state" == stale ]]; then echo "  [dry-run] repair the forge LF managed block in .gitattributes"
     elif [[ -f "$dest" ]]; then echo "  [dry-run] append the forge LF rules to .gitattributes"
     else echo "  [dry-run] create .gitattributes with the forge LF rules"; fi
     return
@@ -170,7 +198,7 @@ merge_gitattributes() {
   if [[ -f "$dest" ]]; then
     local tmp
     tmp="$(mktemp "$TARGET/.gitattributes.XXXXXX")" || exit 1
-    # Strip any existing managed block (complete or partial) and drop only the
+    # Strip a complete managed block (a no-op when state=absent) and drop only the
     # trailing blank lines it leaves, keeping the user's own lines and their
     # internal spacing, then re-append one separator and the canonical block.
     ga_strip_block "$dest" | awk '
@@ -185,7 +213,7 @@ merge_gitattributes() {
     if [[ -s "$tmp" ]]; then printf '\n' >>"$tmp"; fi
     cat "$src" >>"$tmp"
     mv -f "$tmp" "$dest"
-    if [[ $has_marker -eq 1 ]]; then echo "  update  .gitattributes (repaired the forge LF managed block)"
+    if [[ "$state" == stale ]]; then echo "  update  .gitattributes (repaired the forge LF managed block)"
     else echo "  update  .gitattributes (appended the forge LF rules)"; fi
   else
     mkdir -p "$(dirname "$dest")"

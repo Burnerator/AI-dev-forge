@@ -312,7 +312,12 @@ else
     echo "pre-push: the checked-out scanner differs from the pinned commit's bytes; push aborted." >&2
     exit 1
   fi
-  if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
+  # Run the scanner via bash, never as ./scripts/check_secrets.sh: trust-scanner
+  # accepts a 100644 scanner when core.fileMode=false (Windows cannot record the
+  # executable bit), but on a POSIX filesystem that honors permissions git then
+  # materializes it without +x, so a direct ./ invocation would fail. bash runs it
+  # regardless of the mode (the scanner is always a bash script).
+  if ! (cd "$wt" && bash ./scripts/check_secrets.sh "${shas[@]}"); then
     echo "pre-push: secrets gate failed, push aborted." >&2
     exit 1
   fi
@@ -332,7 +337,7 @@ for sha in "${shas[@]}"; do
   [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
   if [[ $bootstrap -eq 1 ]]; then
     echo "pre-push: secrets gate on ${sha:0:12} (its committed scanner)..."
-    if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
+    if ! (cd "$wt" && bash ./scripts/check_secrets.sh "${shas[@]}"); then
       echo "pre-push: secrets gate failed, push aborted." >&2
       exit 1
     fi
@@ -349,7 +354,7 @@ if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
   rn_file="$(mktemp "${TMPDIR:-/tmp}/prepush-refnames.XXXXXX")" || exit 1
   lfs_tmp+=("$rn_file")
   printf '%s\n' "${ref_names[@]}" >"$rn_file"
-  if ! (cd "$scan_wt" && ./scripts/check_secrets.sh --refs-file "$rn_file"); then
+  if ! (cd "$scan_wt" && bash ./scripts/check_secrets.sh --refs-file "$rn_file"); then
     echo "pre-push: a pushed ref name contains a secret, push aborted." >&2
     exit 1
   fi
