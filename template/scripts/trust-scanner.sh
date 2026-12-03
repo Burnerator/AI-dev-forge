@@ -163,8 +163,19 @@ fi
 scanner_resolved="$(resolve "$new" scripts/check_secrets.sh)" || {
   echo "Not changed: cannot review scripts/check_secrets.sh at ${new:0:12}." >&2; exit 1; }
 scanner_final="${scanner_resolved##*$'\n'}"
-if [[ "$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')" != "100755" ]]; then
-  echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable." >&2
+scanner_mode="$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')"
+# Must be a tracked regular file (blob), never a symlink, gitlink or tree. Where
+# git records the executable bit (core.fileMode=true, the Unix default) the
+# scanner must be committed executable (100755); a 100644 there is a red flag.
+# On Windows git cannot record the bit (core.fileMode=false), so the scanner is
+# committed 100644 and we accept it (it runs under bash either way).
+if [[ "$(git config --bool core.fileMode 2>/dev/null || true)" == "false" ]]; then
+  scanner_ok=" 100644 100755 "
+else
+  scanner_ok=" 100755 "
+fi
+if [[ "$scanner_ok" != *" ${scanner_mode:-none} "* ]]; then
+  echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable (mode ${scanner_mode:-none})." >&2
   exit 1
 fi
 # Unique, order kept. Compare whole array elements, never a search in their

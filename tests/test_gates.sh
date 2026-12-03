@@ -952,9 +952,13 @@ git -C "$p" add -A; git -C "$p" commit -qm "escape through a linked directory"
 rejects "refuses an escape through a linked directory" "outside the repository|not tracked" trust "$p" --yes HEAD
 check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
-p="$tmp/trust-noexec"; new_project "$p"
-chmod -x "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "not executable"
-rejects "refuses a scanner that is not a tracked executable" "tracked executable" trust "$p" --yes HEAD
+if [[ $IS_WINDOWS -eq 1 ]]; then
+  echo "  skip refuses a scanner that is not a tracked executable (Windows: git does not record the executable bit)"
+else
+  p="$tmp/trust-noexec"; new_project "$p"
+  chmod -x "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "not executable"
+  rejects "refuses a scanner that is not a tracked executable" "tracked executable" trust "$p" --yes HEAD
+fi
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null
