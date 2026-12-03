@@ -86,6 +86,8 @@ jobs:
     defaults:
       run:
         shell: bash # Git Bash on Windows, so check.sh and the hook run the same way everywhere
+    env:
+      MSYS: winsymlinks:nativestrict # make runtime `ln -s` create native symlinks in Git Bash (Windows); harmless elsewhere
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

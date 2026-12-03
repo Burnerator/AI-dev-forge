@@ -17,7 +17,14 @@ refuses() {
   local desc="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "  FAIL $desc" >&2; fails=$((fails + 1)); else echo "  ok   $desc"; fi
 }
-snapshot() { (cd "$1" && find . -type f | LC_ALL=C sort | xargs shasum; find . -type l -exec readlink {} \;); }
+# Portable file hash: Linux/macOS have sha256sum or shasum; Git Bash on Windows
+# may have neither, so fall back to git hash-object. Snapshots only compare a tree
+# with itself, so the algorithm just has to be stable within a run.
+if command -v sha256sum >/dev/null 2>&1; then _sha() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then _sha() { shasum "$@"; }
+else _sha() { local f; for f in "$@"; do printf '%s  %s\n' "$(git hash-object "$f")" "$f"; done; }
+fi
+snapshot() { (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do _sha "$f"; done; find . -type l -exec readlink {} \;); }
 
 expected=(AGENTS.md CLAUDE.md .mcp.json .vscode/mcp.json .githooks/pre-push
   scripts/check.sh scripts/check_secrets.sh .github/workflows/forge-gates.yml
@@ -77,12 +84,12 @@ check "the git-private gate was not created inside the directory" test ! -e "$p/
 # subdirectory must not write into (or reconfigure) the enclosing repository.
 p="$tmp/enclosing"; mkdir "$p"; git -C "$p" init -q
 "$install" "$p" >/dev/null
-enc_before="$(shasum "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)"
+enc_before="$(_sha "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)"
 mkdir -p "$p/sub"
 out="$("$install" "$p/sub")"
 check "warns that a subdirectory is not a worktree root" grep -q "not the root of a git worktree" <<<"$out"
 check "no git-private gate is created for the subdirectory" test ! -e "$p/sub/.git"
-check "the enclosing repository's gate is untouched" test "$(shasum "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)" = "$enc_before"
+check "the enclosing repository's gate is untouched" test "$(_sha "$p/.git/forge-hooks/pre-push" | cut -d' ' -f1)" = "$enc_before"
 
 echo "warns about hooks that core.hooksPath would switch off"
 p="$tmp/other-hooks"; mkdir -p "$p"; git -C "$p" init -q
