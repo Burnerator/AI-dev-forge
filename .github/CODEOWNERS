@@ -1,0 +1,13 @@
+# Maintainers. Every pull request needs an approving review from one of them;
+# branch protection requires Code Owner review, so these paths are covered.
+*                      @chemapolo @fernanzambrano @cgoros
+
+# The gates: code that runs on every push and in CI. Changes need a regression test.
+/template/.githooks/   @chemapolo @fernanzambrano @cgoros
+/template/scripts/     @chemapolo @fernanzambrano @cgoros
+/template/.github/     @chemapolo @fernanzambrano @cgoros
+/scripts/              @chemapolo @fernanzambrano @cgoros
+/.githooks/            @chemapolo @fernanzambrano @cgoros
+/.github/              @chemapolo @fernanzambrano @cgoros
+/.gitleaks.toml        @chemapolo @fernanzambrano @cgoros
+/.gitleaksignore       @chemapolo @fernanzambrano @cgoros

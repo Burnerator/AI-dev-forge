@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# forge-gate: do not chain  (unique marker; chain_existing_hooks refuses a
+# forge.previousHook that carries this line, since chaining a copy of the gate
+# would run it twice / recurse. Keep this line verbatim.)
+# Blocks the push unless the commits being pushed pass the gates.
+#
+# 1) Secrets gate over all local refs PLUS every pushed ref tip and its history
+#    (even a commit that no local ref points to). The scanner is never taken
+#    from the working copy, the pushed commits or the push destination. It is
+#    the committed scripts/check_secrets.sh (and .gitleaks.toml/.gitleaksignore)
+#    of a commit you pinned after reviewing it, once per clone and again
+#    whenever you accept a new scanner version:
+#        scripts/trust-scanner.sh refs/remotes/origin/main
+#    (it shows the scanner diff and stores the commit ID in forge.trustedCommit).
+#    A pin does not move on fetch. Unset: the push is refused. If nothing is
+#    pinned yet or the pinned commit has no scanner (the push that introduces
+#    the forge), the push is refused unless run as FORGE_BOOTSTRAP=1 git push ...,
+#    which scans with each pushed tip's own scanner.
+# 2) Quality gate: each pushed ref tip is checked out in a clean temporary
+#    worktree (no .env, no uncommitted changes) and runs its own scripts/check.sh,
+#    so what is tested is what is published. Intermediate commits of a push
+#    are not run individually; CI tests every pushed tip too.
+#    That check.sh is code from the pushed commit, run with your privileges and
+#    environment, exactly like running the project's tests yourself: only push
+#    commits whose code you have read.
+#
+# Trust boundary: this is a guard against mistakes by the person pushing, not
+# against that person (git push --no-verify skips it). CI and branch protection
+# are the controls that do not depend on the client.
+#
+# Enable once per clone (git-private path, survives branch switches):
+#   git config core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
+set -euo pipefail
+# Scan and check the objects git actually transfers, never replacement objects.
+export GIT_NO_REPLACE_OBJECTS=1
+# Legacy grafts (.git/info/grafts) could rewrite the ancestry the scans walk
+# while a push still sends the real history: ignore them.
+export GIT_GRAFT_FILE=/nonexistent/forge-ignores-grafts # a path that never exists; /dev/null would count as a graft file
+repo_root="$(git rev-parse --show-toplevel)"
+
+# git >= 2.40 is required (--attr-source for filter-free checkouts).
+git_version="$(git version | sed -n 's/^git version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')"
+read -r git_major git_minor <<<"${git_version:-0 0}"
+if [[ $git_major -lt 2 || ( $git_major -eq 2 && $git_minor -lt 40 ) ]]; then
+  echo "pre-push: git 2.40 or newer is required (found: $(git version)); push aborted." >&2
+  exit 1
+fi
+
+worktrees=()
+lfs_tmp=()  # temp files/dirs, removed by the cleanup trap even on interruption
+cleanup() {
+  local wt
+  for wt in ${worktrees[@]+"${worktrees[@]}"}; do
+    git -C "$repo_root" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
+  done
+  local t
+  for t in ${lfs_tmp[@]+"${lfs_tmp[@]}"}; do rm -rf "$t" 2>/dev/null
+  done
+}
+# EXIT alone is not enough: an interrupt (Ctrl-C) or a kill while a payload is
+# staged must still wipe it. Trap INT/TERM to exit, which runs the EXIT handler,
+# so a copy of a sensitive payload is never left on disk.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# checkout <commit>: clean detached worktree of <commit>; prints its path.
+# Called in $(...), where errexit does not apply, so every step is checked.
+empty_tree="$(git -C "$repo_root" hash-object -t tree /dev/null)"
+# A committed .gitattributes is neutralized by --attr-source below, but a
+# repository-local .git/info/attributes is always read and can select a
+# smudge/process filter that runs arbitrary code during checkout, before any
+# verification. A filter only runs when its driver is configured, so disable
+# every configured filter driver (any scope) for the checkout; an attribute that
+# names an unconfigured driver is already a no-op. Computed once.
+filter_off=()
+while IFS= read -r _drv; do
+  [[ -n "$_drv" ]] || continue
+  filter_off+=(-c "filter.$_drv.smudge=cat" -c "filter.$_drv.clean=cat" \
+    -c "filter.$_drv.process=" -c "filter.$_drv.required=false")
+done < <(git -C "$repo_root" config --name-only --get-regexp '^filter\..*\.(smudge|clean|process|required)$' 2>/dev/null \
+  | sed -E 's/^filter\.(.*)\.(smudge|clean|process|required)$/\1/' | sort -u || true)
+checkout() {
+  local wt
+  wt="$(mktemp -d "${TMPDIR:-/tmp}/prepush.XXXXXX")" || return 1
+  # Raw bytes only: hooks off (no post-checkout running pushed code before the
+  # gates); attributes read from the empty tree with no attributes file and every
+  # configured filter driver disabled, so neither a committed .gitattributes nor
+  # .git/info/attributes can run a smudge/process filter or an eol conversion;
+  # and sparse-checkout forced off, so the checkout is the whole tree (a sparse
+  # clone can otherwise omit the pinned .gitleaks.toml and silently drop its
+  # rules). Needs git >= 2.40 (--attr-source).
+  if ! git -C "$repo_root" -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
+    -c core.sparseCheckout=false -c core.sparseCheckoutCone=false \
+    ${filter_off[@]+"${filter_off[@]}"} --attr-source="$empty_tree" \
+    worktree add --quiet --detach "$wt" "$1" >&2; then
+    rm -rf "$wt"
+    return 1
+  fi
+  printf '%s\n' "$wt"
+}
+# verify_raw <worktree> <commit>: the scanner and policy files in the checkout
+# (links followed) must be byte-identical to the committed blobs. A policy file
+# present in the pinned commit but missing from the checkout fails closed: a
+# partial (e.g. sparse) checkout must never silently drop the reviewed policy and
+# fall back to built-in rules.
+verify_raw() {
+  local wt="$1" commit="$2" f real wtreal rel want have
+  for f in scripts/check_secrets.sh .gitleaks.toml .gitleaksignore; do
+    if [[ ! -e "$wt/$f" ]]; then
+      # Absent from the checkout: fine only if the pinned commit has no such file.
+      git -C "$repo_root" cat-file -e "$commit:$f" 2>/dev/null && return 1
+      continue
+    fi
+    # Sentinel capture keeps a trailing newline that `$(...)` would strip (which
+    # would make us hash a different path than the one that actually exists);
+    # realpath failure then shows as an empty value. Any CR/LF in a resolved path
+    # is pathological: fail closed.
+    # realpath prints the path plus a terminating newline. The sentinel x keeps a
+    # filename's OWN trailing newline that $(...) would otherwise strip; then drop
+    # the x and exactly one terminator newline. A real file name with a trailing
+    # newline leaves a second newline here, so the CR/LF check below still catches
+    # it, while an ordinary path passes.
+    real="$(realpath "$wt/$f" 2>/dev/null; printf x)"; real="${real%x}"; real="${real%$'\n'}"
+    wtreal="$(realpath "$wt" 2>/dev/null; printf x)"; wtreal="${wtreal%x}"; wtreal="${wtreal%$'\n'}"
+    [[ -n "$real" && -n "$wtreal" ]] || return 1
+    case "$real" in *$'\n'*|*$'\r'*) return 1 ;; esac
+    case "$wtreal" in *$'\n'*|*$'\r'*) return 1 ;; esac
+    rel="${real#"$wtreal"/}"
+    [[ "$rel" == "$real" ]] && return 1 # resolves outside the checkout
+    want="$(git -C "$repo_root" rev-parse --verify --quiet "$commit:$rel")" || return 1
+    have="$(git -C "$repo_root" hash-object --no-filters "$real")" || return 1
+    [[ "$want" == "$have" ]] || return 1
+  done
+}
+checkout_failed() {
+  echo "pre-push: cannot create a clean checkout of $1; no gate ran, push aborted." >&2
+  exit 1
+}
+# materialize_lfs <worktree>: the gate checkout is filter-free, so LFS-tracked
+# files are left as pointer text. The quality gate runs the project's own tests,
+# which may need the real asset bytes. Replace the pointers with their payloads
+# from LOCAL LFS storage via an explicit, LFS-only git-lfs checkout — a known
+# tool, no network, no attribute-selected filters, so nothing arbitrary runs.
+# Best effort (this version does not scan LFS payload contents for secrets).
+materialize_lfs() {
+  command -v git-lfs >/dev/null 2>&1 || return 0
+  git -C "$1" lfs checkout >/dev/null 2>&1 || true
+}
+
+# Read what is being pushed before running any gate.
+shas=()
+ref_names=() # names of refs being created/updated (not deletions), to scan for secrets
+input_lines=() # kept verbatim, to hand to chained hooks
+while IFS= read -r line; do
+  input_lines+=("$line")
+  read -r local_ref local_sha remote_ref _remote_sha <<<"$line"
+  [[ "$local_sha" =~ ^0+$ ]] && continue # deletion (all-zero ID, SHA-1 or SHA-256): nothing to test
+  # The forge pin ref (refs/forge/*) only keeps the reviewed scanner commit
+  # reachable locally so gc cannot prune it; it must never be published. A mirror
+  # push (git push --mirror) would otherwise carry it and republish history a
+  # later rewrite removed from the branches. Refuse to push it to the remote (a
+  # deletion, handled above, is fine).
+  if [[ "$local_ref" == refs/forge/* || "$remote_ref" == refs/forge/* ]]; then
+    # Do not echo $local_ref/$remote_ref: a ref name can itself carry a secret and
+    # these early paths run before the ref-name scan, so a raw name would reach
+    # terminal/CI logs. The namespace is enough to diagnose.
+    echo "pre-push: refusing to push a refs/forge/* ref (name not shown): the forge pin ref is local-only." >&2
+    echo "  Publishing it (e.g. git push --mirror) could republish rewritten-away history." >&2
+    echo "  Push explicit branches and tags instead." >&2
+    exit 1
+  fi
+  if ! git -C "$repo_root" cat-file -e "${local_sha}^{commit}" 2>/dev/null; then
+    # $local_sha is a git-computed object id (safe to show); $local_ref is a
+    # user-chosen name that can carry a secret and is not scanned yet, so omit it.
+    echo "pre-push: a pushed ref ($local_sha, name not shown) is not a commit; refusing to push it unchecked." >&2
+    exit 1
+  fi
+  shas+=("$local_sha")
+  # Both the local and the destination name reach the remote; scan each.
+  ref_names+=("$local_ref")
+  [[ -n "$remote_ref" && "$remote_ref" != "$local_ref" ]] && ref_names+=("$remote_ref")
+done
+
+# chain_existing_hooks: core.hooksPath replaces the hooks directory, so run what
+# would otherwise have run: the project's previous pre-push hook in
+# $GIT_COMMON_DIR/hooks (for example Git LFS or another tool's hook) or, if
+# there is none and the repository uses Git LFS, `git lfs pre-push`. Without
+# this, LFS objects would not be uploaded and clones would get bare pointers.
+scan_wt="" # a checkout whose pinned rules scan the pushed ref names (set below)
+
+# If you already had a custom core.hooksPath (husky, lefthook, ...), record its
+# pre-push hook before switching: git config forge.previousHook <path>.
+chain_existing_hooks() {
+  local legacy uses_lfs=0 tip
+  legacy="$(git -C "$repo_root" config --get forge.previousHook || true)"
+  if [[ -n "$legacy" ]]; then
+    [[ "$legacy" != /* ]] && legacy="$repo_root/$legacy"
+    if [[ ! -x "$legacy" ]]; then
+      echo "pre-push: forge.previousHook '$legacy' is not an executable file; push aborted." >&2
+      exit 1
+    fi
+    # Refuse a previousHook that is itself a forge gate: the git-private active
+    # copy, the worktree .githooks/pre-push, a symlink alias to either, or any
+    # future copy. Chaining a copy of the gate would run it twice and could
+    # recurse. The gate carries a unique marker line; grep follows symlinks to
+    # the target, so an alias is caught too. Done here, before the hook runs.
+    if grep -q 'forge-gate: do not chain' "$legacy" 2>/dev/null; then
+      echo "pre-push: forge.previousHook '$legacy' is itself a forge gate; chaining it" >&2
+      echo "  would run the gate twice. Point forge.previousHook at your project's own" >&2
+      echo "  previous pre-push hook, or unset it; push aborted." >&2
+      exit 1
+    fi
+  else
+    legacy="$(git -C "$repo_root" rev-parse --git-common-dir)/hooks/pre-push"
+    [[ "$legacy" != /* ]] && legacy="$repo_root/$legacy"
+  fi
+  if git -C "$repo_root" config --get-regexp '^filter\.lfs\.' >/dev/null 2>&1; then
+    uses_lfs=1
+  fi
+  # LFS anywhere in the pushed history (attributes or pointer files), not
+  # just at the pushed tips or in the checked-out branch.
+  if [[ $uses_lfs -eq 0 && ${#shas[@]} -gt 0 ]]; then
+    # The whole pushed history: tracking refs say what the fetch URL has, not
+    # what the push destination (possibly a different pushurl) has. -1 stops at
+    # the first match, so this stays cheap when LFS is in use.
+    # --diff-merges=separate: a default `git log -G` shows merge commits with no
+    # diff, so a pointer (or attribute) introduced only while resolving a merge
+    # would be missed, leaving uses_lfs=0 and its payload unuploaded. Search the
+    # per-parent merge diffs too.
+    if [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G 'filter=lfs' "${shas[@]}" -- .gitattributes '*/.gitattributes' 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://git-lfs.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://hawser.github.com/spec/v1' "${shas[@]}" 2>/dev/null)" ]] \
+      || [[ -n "$(git -C "$repo_root" log --format=%H -1 --diff-merges=separate -G '^version https://git-media.io/v/2' "${shas[@]}" 2>/dev/null)" ]]; then
+      uses_lfs=1
+    fi
+    for tip in "${shas[@]}"; do # attributes present at a tip, even if already on a remote
+      if git -C "$repo_root" grep -q 'filter=lfs' "$tip" -- .gitattributes '*/.gitattributes' 2>/dev/null; then
+        uses_lfs=1
+      fi
+    done
+  fi
+  if [[ -x "$legacy" ]]; then
+    echo "pre-push: running the previous pre-push hook ($legacy)..."
+    printf '%s\n' ${input_lines[@]+"${input_lines[@]}"} | "$legacy" "$@" || {
+      echo "pre-push: the previous pre-push hook failed, push aborted." >&2
+      exit 1
+    }
+  fi
+  # Always, when LFS is in use, even if a previous hook ran: that hook may not
+  # be LFS's, and running git lfs pre-push twice is harmless.
+  if [[ $uses_lfs -eq 1 ]]; then
+    if ! command -v git-lfs >/dev/null 2>&1; then
+      echo "pre-push: this push contains Git LFS content but git-lfs is not installed; push aborted." >&2
+      exit 1
+    fi
+    echo "pre-push: running git lfs pre-push..."
+    printf '%s\n' ${input_lines[@]+"${input_lines[@]}"} | git lfs pre-push "$@" || {
+      echo "pre-push: git lfs pre-push failed, push aborted." >&2
+      exit 1
+    }
+  fi
+}
+
+if [[ ${#shas[@]} -eq 0 ]]; then
+  chain_existing_hooks "$@"
+  exit 0
+fi
+
+# Resolve the trusted scanner: a pinned commit, never a ref that moves on fetch.
+bootstrap=0
+trusted="$(git -C "$repo_root" config --get forge.trustedCommit || true)"
+if [[ -z "$trusted" ]]; then
+  bootstrap=1 # nothing pinned yet
+elif [[ ! "$trusted" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+  echo "pre-push: forge.trustedCommit must be a full commit ID, not '$trusted'; push aborted." >&2
+  echo "  Pin a reviewed commit with: scripts/trust-scanner.sh <commit>" >&2
+  exit 1
+elif ! git -C "$repo_root" cat-file -e "${trusted}^{commit}" 2>/dev/null; then
+  echo "pre-push: pinned scanner commit ${trusted:0:12} is not in this clone (fetch it); push aborted." >&2
+  exit 1
+elif ! git -C "$repo_root" cat-file -e "$trusted:scripts/check_secrets.sh" 2>/dev/null; then
+  bootstrap=1 # the pinned commit predates the forge
+fi
+
+if [[ $bootstrap -eq 1 ]]; then
+  if [[ "${FORGE_BOOTSTRAP:-}" != "1" ]]; then
+    echo "pre-push: no trusted scanner pinned (or the pinned commit has none), so there is" >&2
+    echo "  nothing reviewed to scan with. Pin one: scripts/trust-scanner.sh refs/remotes/origin/main" >&2
+    echo "  Only for the push that introduces the forge: FORGE_BOOTSTRAP=1 git push ..." >&2
+    echo "  (each pushed tip is then scanned with its own scanner)." >&2
+    exit 1
+  fi
+  echo "pre-push: FORGE_BOOTSTRAP=1: using each pushed tip's own scanner."
+else
+  echo "pre-push: secrets gate (scanner from pinned commit ${trusted:0:12}; all refs + pushed commits)..."
+  wt="$(checkout "$trusted")" || checkout_failed "pinned commit ${trusted:0:12}"
+  worktrees+=("$wt")
+  scan_wt="$wt"
+  if ! verify_raw "$wt" "$trusted"; then
+    echo "pre-push: the checked-out scanner differs from the pinned commit's bytes; push aborted." >&2
+    exit 1
+  fi
+  if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
+    echo "pre-push: secrets gate failed, push aborted." >&2
+    exit 1
+  fi
+fi
+
+# Check out every pushed tip once (clean, filter-free). No commit code runs in
+# this loop: in bootstrap mode it scans each tip with its own committed scanner,
+# and in both modes it fixes scan_wt (the checkout whose reviewed rules scan the
+# pushed ref names) and keeps the checkouts for the quality gate below.
+# Diagnostics name the commit by its OID, never the ref name (a ref name can
+# itself carry a secret; see the ref-name scan below).
+sha_wts=()
+for sha in "${shas[@]}"; do
+  wt="$(checkout "$sha")" || checkout_failed "${sha:0:12}"
+  worktrees+=("$wt")
+  sha_wts+=("$wt")
+  [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
+  if [[ $bootstrap -eq 1 ]]; then
+    echo "pre-push: secrets gate on ${sha:0:12} (its committed scanner)..."
+    if ! (cd "$wt" && ./scripts/check_secrets.sh "${shas[@]}"); then
+      echo "pre-push: secrets gate failed, push aborted." >&2
+      exit 1
+    fi
+  fi
+done
+
+# Scan the names of the refs being pushed (a secret in a branch or lightweight
+# tag name reaches the remote too, and the object/message scans never see it),
+# with the same reviewed rules as the checkout used above. This runs BEFORE the
+# quality gate below: check.sh executes the pushed commit's own code, which could
+# otherwise modify scan_wt's scanner (after verify_raw) before this scan reads it.
+# All secret scanning therefore completes on bytes no commit code has touched.
+if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
+  rn_file="$(mktemp "${TMPDIR:-/tmp}/prepush-refnames.XXXXXX")" || exit 1
+  lfs_tmp+=("$rn_file")
+  printf '%s\n' "${ref_names[@]}" >"$rn_file"
+  if ! (cd "$scan_wt" && ./scripts/check_secrets.sh --refs-file "$rn_file"); then
+    echo "pre-push: a pushed ref name contains a secret, push aborted." >&2
+    exit 1
+  fi
+fi
+
+# Quality gate LAST: it runs the pushed commit's code (check.sh), so every secret
+# scan above (history, metadata, ref names) has already passed.
+for i in "${!shas[@]}"; do
+  sha="${shas[$i]}"
+  wt="${sha_wts[$i]}"
+  echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
+  materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
+  if ! (cd "$wt" && ./scripts/check.sh); then
+    echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
+    exit 1
+  fi
+done
+
+# All gates passed: run the hooks core.hooksPath would otherwise have bypassed.
+chain_existing_hooks "$@"
