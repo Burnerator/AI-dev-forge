@@ -26,6 +26,10 @@ Anything that **must** hold is checked by deterministic tooling instead of the m
 
 `AGENTS.md` and `.agents/skills/` are the single source of truth. Client-specific files only point at them.
 
+## Platforms
+
+The gate is shell + git. **Linux** and **macOS** are the supported platforms and are green in CI (Linux on every push/PR, macOS on the default branch). **Windows (Git Bash) is experimental:** the scripts and a `windows-latest` CI leg run there, but known Git-for-Windows gaps remain — symlink and linked-worktree path handling, bundled LFS tooling precedence, and line-ending edge cases — tracked in [#10](https://github.com/Burnerator/AI-dev-forge/issues/10). The Windows CI leg is informational, not a merge gate; do not rely on the gate on Windows until those land.
+
 ## Quick start
 
 Apply the forge to one of your projects:

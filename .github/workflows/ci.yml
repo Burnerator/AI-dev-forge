@@ -83,6 +83,10 @@ jobs:
         # PR runs with failures/cancellations.
         os: ${{ github.ref == 'refs/heads/main' && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
+    # Windows (Git Bash) is experimental (see README "Platforms" and issue #10): its
+    # leg is informational and must not fail the workflow, while Linux and macOS stay
+    # strict required gates.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     defaults:
       run:
         shell: bash # Git Bash on Windows, so check.sh and the hook run the same way everywhere
