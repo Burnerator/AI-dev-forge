@@ -54,7 +54,7 @@ jobs:
           (cd "$d" && echo "${GITLEAKS_SHA256}  $f" | sha256sum -c - && tar -xzf "$f" gitleaks)
           sudo install -m 0755 "$d/gitleaks" /usr/local/bin/gitleaks
       - name: Secrets gate (history of the commit under test only)
-        run: ./scripts/check_secrets.sh --only HEAD
+        run: bash ./scripts/check_secrets.sh --only HEAD
       # A known-format token in a branch or lightweight-tag NAME reaches the remote
       # too, and the history/object scans never see it. Reuse the exact detection
       # the local pre-push hook applies to ref names (check_secrets.sh --refs-file),
@@ -68,14 +68,14 @@ jobs:
           # forge-test: ref-name scan (extracted and run by tests/test_gates.sh)
           rnf="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/refname.XXXXXX")"
           printf '%s\n' "$GITHUB_REF" >"$rnf"
-          ./scripts/check_secrets.sh --refs-file "$rnf"
+          bash ./scripts/check_secrets.sh --refs-file "$rnf"
       - name: Secrets gate on the pushed tag (message and tagger identity)
         if: github.ref_type == 'tag'
         env:
           # The object the push event reported; the gate fails if the fetched
           # tag is a different object (the tag moved).
           PUSHED_OBJECT: ${{ github.event.after }}
-        run: ./scripts/check_secrets.sh --tag refs/forge/pushed-tag "$PUSHED_OBJECT"
+        run: bash ./scripts/check_secrets.sh --tag refs/forge/pushed-tag "$PUSHED_OBJECT"
 
   checks:
     runs-on: ubuntu-latest

@@ -353,6 +353,20 @@ check "CI's ref-name scan does not echo the token" test -z "$(grep -F "$ci_tok" 
 # gets green checks (the local hook still catches it, but CI is the backstop).
 check "the forge's own CI scans the pushed ref name" \
   grep -q 'check_secrets.sh --refs-file' "$forge/.github/workflows/ci.yml"
+# The shipped workflow must run the scanner via bash, not ./scripts/..., so a
+# project with a 100644 scanner (Windows / core.fileMode=false) does not fail a
+# POSIX CI runner with Permission denied (the hook already invokes it via bash).
+check "the shipped workflow runs the HEAD scan via bash" grep -q 'run: bash \./scripts/check_secrets\.sh --only HEAD' "$wf"
+check "the shipped workflow runs the ref-name scan via bash" grep -q 'bash \./scripts/check_secrets\.sh --refs-file' "$wf"
+check "the shipped workflow runs the tag scan via bash" grep -q 'bash \./scripts/check_secrets\.sh --tag' "$wf"
+p="$tmp/ci-mode644"; new_project "$p"
+git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
+git -C "$p" commit -qm "scanner recorded 100644"
+git -C "$p" config core.fileMode false
+check "fixture: the scanner is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check_secrets.sh | awk '{print $1}')" = 100644
+m="$tmp/ci-mode644.co"; git clone -q "$p" "$m" >/dev/null 2>&1
+check "a 100644 scanner is materialized without +x in a fresh checkout" test ! -x "$m/scripts/check_secrets.sh"
+check "the workflow's HEAD scan runs a 100644 scanner via bash" bash -c "cd '$m' && bash ./scripts/check_secrets.sh --only HEAD"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated

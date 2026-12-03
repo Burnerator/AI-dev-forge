@@ -129,39 +129,48 @@ ga_strip_block() {
     { print }
   ' "$1"
 }
-# ga_block_state <file> <src>: classify the managed block in <file> against the
+# ga_block_state <file> <src>: classify ALL managed markers in <file> against the
 # canonical <src>, printing one of:
-#   absent     — no GA_START marker
-#   incomplete — a GA_START with no following GA_END (partial write / hand-edit)
-#   stale      — a complete block whose contents differ from <src>
-#   current    — a complete block byte-identical to <src> (CR ignored)
+#   absent   — no GA_START and no GA_END marker
+#   current  — EXACTLY ONE well-formed block (one start, one end, ordered),
+#              byte-identical to <src> (CR ignored)
+#   stale    — exactly one well-formed block whose contents differ from <src>
+#   damaged  — anything else: an unclosed block, a stray end, or duplicate/nested
+#              blocks. The forge's extent cannot be told from the user's own rules,
+#              so the caller preserves the file instead of risking their deletion.
 ga_block_state() {
   awk -v s="$GA_START" -v e="$GA_END" -v srcfile="$2" '
     function norm(x) { sub(/\r$/, "", x); return x }
     BEGIN { while ((getline l < srcfile) > 0) want = want norm(l) "\n" }
     {
       line = norm($0)
-      if (!started && line == s) { started = 1; got = line "\n"; next }
-      if (started && !ended)     { got = got line "\n"; if (line == e) ended = 1 }
+      if (line == s) { ns++; if (ns == 1 && ne == 0) { capturing = 1 } }
+      if (capturing) { got = got line "\n" }
+      if (line == e) { ne++; if (capturing) { capturing = 0; closed = 1 } }
     }
     END {
-      if (!started) { print "absent" }
-      else if (!ended) { print "incomplete" }
-      else if (got == want) { print "current" }
-      else { print "stale" }
+      if (ns == 0 && ne == 0) { print "absent" }
+      else if (ns == 1 && ne == 1 && closed) { print (got == want ? "current" : "stale") }
+      else { print "damaged" }
     }
   ' "$1"
+}
+# file_mode <path>: the file permission bits in octal, portably (BSD/macOS stat
+# first, then GNU stat as on Linux and Git Bash). Empty if neither is available.
+file_mode() {
+  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null || true
 }
 # merge_gitattributes: ensure the forge's LF rules are present in the target's
 # .gitattributes WITHOUT overwriting any existing attributes. The gate is shell,
 # so these LF rules are what keep a Windows checkout (core.autocrlf=true) from
 # rewriting the scripts and hooks to CRLF and silently breaking it. The rules sit
-# in a marked block. A complete block that drifts from the canonical one (a stale
-# or hand-edited rule) is repaired atomically (strip exactly the block, re-append
-# the canonical one, write via a temp file and rename). An INCOMPLETE block (a
-# start marker with no closing marker) is NOT auto-repaired: its extent cannot be
-# told from the user's own rules below it, so stripping would risk deleting them —
-# the file is left untouched and a warning asks to fix the marker.
+# in a marked block. Exactly ONE well-formed block that drifts from the canonical
+# one (a stale or hand-edited rule) is repaired atomically (strip exactly the
+# block, re-append the canonical one, write via a temp file and rename that keeps
+# the file's existing permissions). A DAMAGED layout — an unclosed block, a stray
+# end marker, or duplicate/nested blocks — is NOT auto-repaired: the forge's extent
+# cannot be told from the user's own rules, so stripping could delete them; the
+# file is left untouched and a warning asks to fix the markers.
 merge_gitattributes() {
   local dest="$TARGET/.gitattributes" src="$FORGE_DIR/template/.gitattributes"
   file_slot "$dest"
@@ -179,14 +188,15 @@ merge_gitattributes() {
     current)
       echo "  ok      .gitattributes (forge LF rules already present)"
       return ;;
-    incomplete)
-      # Fix: do NOT strip to end of file. The user may have added their own rules
-      # below a block whose closing marker was lost; deleting to EOF would destroy
-      # them. Preserve the file and ask the user to restore or remove the markers.
-      echo "  warn    .gitattributes has an AI-dev-forge start marker with no closing"
-      echo "          '$GA_END' line (a partial write or a hand-edit). The LF policy is"
-      echo "          NOT guaranteed, but nothing was changed, so your own rules are"
-      echo "          untouched. Restore or remove the markers and re-run the installer."
+    damaged)
+      # Do NOT rewrite. An unclosed block, a stray end marker, or duplicate/nested
+      # blocks make the forge's extent ambiguous; stripping could delete the user's
+      # own rules. Preserve the file and ask them to fix the markers by hand.
+      echo "  warn    .gitattributes has malformed AI-dev-forge markers (an unclosed" >&2
+      echo "          block, a stray '$GA_END', or duplicate/nested blocks). The LF" >&2
+      echo "          policy is NOT guaranteed, but nothing was changed, so your own" >&2
+      echo "          rules are untouched. Fix the markers so there is exactly one" >&2
+      echo "          start...end block (or remove them) and re-run the installer." >&2
       return ;;
   esac
   if [[ $DRY_RUN -eq 1 ]]; then
@@ -196,7 +206,11 @@ merge_gitattributes() {
     return
   fi
   if [[ -f "$dest" ]]; then
-    local tmp
+    local tmp dest_mode
+    # Preserve the existing file's permissions: mktemp creates the temp 0600, so a
+    # previously group/other-readable .gitattributes would otherwise become private
+    # to the owner in a shared checkout after the rename.
+    dest_mode="$(file_mode "$dest")"
     tmp="$(mktemp "$TARGET/.gitattributes.XXXXXX")" || exit 1
     # Strip a complete managed block (a no-op when state=absent) and drop only the
     # trailing blank lines it leaves, keeping the user's own lines and their
@@ -212,6 +226,7 @@ merge_gitattributes() {
     # $tmp in one pipeline).
     if [[ -s "$tmp" ]]; then printf '\n' >>"$tmp"; fi
     cat "$src" >>"$tmp"
+    [[ -n "$dest_mode" ]] && chmod "$dest_mode" "$tmp"
     mv -f "$tmp" "$dest"
     if [[ "$state" == stale ]]; then echo "  update  .gitattributes (repaired the forge LF managed block)"
     else echo "  update  .gitattributes (appended the forge LF rules)"; fi

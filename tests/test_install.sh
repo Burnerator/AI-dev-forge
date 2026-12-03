@@ -56,21 +56,36 @@ before="$(cat "$p/.gitattributes")"
 check "a second install does not change .gitattributes" test "$before" = "$(cat "$p/.gitattributes")"
 check "the managed block appears exactly once" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
 
-echo ".gitattributes repairs a stale block but preserves an incomplete one"
+echo ".gitattributes repairs a stale block but preserves a damaged layout"
 # An INCOMPLETE block (start marker, no closing marker) must NOT be auto-stripped
 # to end of file: a user's own rules below a block whose end marker was lost would
-# be destroyed. The installer leaves the file untouched and warns to fix the marker.
+# be destroyed. The installer leaves the file untouched and warns to fix the markers.
 p="$tmp/ga-incomplete"; mkdir "$p"
 "$install" "$p" >/dev/null
 printf '*.myext text\n' >> "$p/.gitattributes" # a project rule BELOW the managed block
 grep -v '^# <<< AI-dev-forge' "$p/.gitattributes" > "$p/.gitattributes.x" && mv "$p/.gitattributes.x" "$p/.gitattributes"
 check "fixture: the block is now incomplete (no end marker)" test -z "$(grep -F '# <<< AI-dev-forge' "$p/.gitattributes")"
 before="$(cat "$p/.gitattributes")"
-out="$("$install" "$p")"
+out="$("$install" "$p" 2>&1)" # the warning goes to stderr
 check "an incomplete block is reported, not silently 'already present'" test -z "$(grep 'already present' <<<"$out")"
-check "warns about the start marker with no closing line" grep -q 'start marker with no closing' <<<"$out"
+check "warns about malformed markers (unclosed block)" grep -q 'malformed AI-dev-forge markers' <<<"$out"
 check "the project's own rule below the damaged block is preserved" grep -q '^\*\.myext text$' "$p/.gitattributes"
 check "an incomplete block is not stripped to EOF (file unchanged)" test "$before" = "$(cat "$p/.gitattributes")"
+# A stale COMPLETE block FOLLOWED BY a second, unclosed start marker and the
+# user's own rules: validating only the first block would strip everything after
+# the second marker. The whole layout is damaged, so the file must be preserved.
+p="$tmp/ga-dup"; mkdir "$p"
+printf '%s\n' \
+  '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
+  '*.sh text eol=lf' \
+  '# <<< AI-dev-forge <<<' \
+  '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
+  '*.myext text' > "$p/.gitattributes" # a dangling second start, user rule below it
+before="$(cat "$p/.gitattributes")"
+out="$("$install" "$p" 2>&1)"
+check "a stale block plus a dangling second marker is treated as damaged" grep -q 'malformed AI-dev-forge markers' <<<"$out"
+check "a damaged (duplicate) layout is not rewritten (file unchanged)" test "$before" = "$(cat "$p/.gitattributes")"
+check "the user's rule under the second marker is preserved" grep -q '^\*\.myext text$' "$p/.gitattributes"
 # A stale COMPLETE block (old, broad *.sh rule) is brought up to the scoped rules.
 p="$tmp/ga-stale"; mkdir "$p"
 printf '%s\n' '# user rule' '*.md text' \
@@ -92,6 +107,19 @@ check "a CRLF stale block is recognized and repaired" grep -q 'repaired the forg
 check "exactly one managed block after a CRLF repair" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
 check "the old broad *.sh rule is gone after a CRLF repair" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
 check "a foreign *.sh is not forced to LF after the CRLF repair (effective attr)" test "$(git -C "$p" check-attr eol -- other.sh | sed 's/.*eol: //')" = unspecified
+# The atomic repair writes via mktemp (0600) + rename; it must restore the
+# existing file's permissions, or a group/other-readable .gitattributes would
+# become owner-only in a shared checkout. Compare before/after so the invariant
+# holds whatever mode bits the platform records.
+gmode() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null; }
+p="$tmp/ga-mode"; mkdir "$p"
+printf '%s\n' '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
+  '*.sh text eol=lf' '# <<< AI-dev-forge <<<' > "$p/.gitattributes" # stale -> forces a repair
+chmod 0640 "$p/.gitattributes"
+mode_before="$(gmode "$p/.gitattributes")"
+"$install" "$p" >/dev/null
+check "the repair rewrote the stale block (fixture)" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
+check "the repaired .gitattributes keeps its original permissions" test "$(gmode "$p/.gitattributes")" = "$mode_before"
 
 echo ".gitattributes rules are scoped to the forge's files, conflicts reported"
 p="$tmp/ga-scope"; mkdir "$p"; git -C "$p" init -q
