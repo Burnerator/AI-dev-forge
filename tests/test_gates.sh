@@ -592,9 +592,33 @@ check "nothing reached the remote" no_remote_ref "$p.remote.git" refs/heads/main
 
 lfsbin="$tmp/lfsbin"; mkdir -p "$lfsbin"; lfsmark="$tmp/lfs.ran"
 printf '#!/usr/bin/env bash\necho "$*" > "%s"; cat >> "%s"\n' "$lfsmark" "$lfsmark" > "$lfsbin/git-lfs"; chmod +x "$lfsbin/git-lfs"
+# An empty, controlled GIT_EXEC_PATH: git looks for the `git-lfs` helper in its
+# exec-path FIRST, then PATH. On Git for Windows the bundled git-lfs lives in the
+# exec-path, so it would win over a mock placed on PATH and the hook would run the
+# real binary (which, for the merge-only pointer, tries to upload a dummy object).
+# Pointing GIT_EXEC_PATH at an empty dir keeps git-lfs out of the exec-path, so the
+# mock on PATH is resolved on every platform. Git's builtins (rev-parse, worktree,
+# log, cat-file, ...) are compiled into git and still work with an empty exec-path;
+# git-lfs is the only separate helper these mock tests exercise.
+lfs_exec="$tmp/empty-exec"; mkdir -p "$lfs_exec"
+# run_prepush <project> <branch> [home]: run the installed pre-push hook directly,
+# exactly as git would (cwd at the worktree root, the push line on stdin, remote
+# name and URL as args), but under the controlled GIT_EXEC_PATH + mock PATH above.
+# Bootstrap mode (no pinned scanner): these fixtures pin nothing. Returns the
+# hook's exit status. Preferred over `git push` for the git-lfs MOCK tests so the
+# mock always wins; the real-object test below keeps a real `git push`.
+run_prepush() {
+  local proj="$1" branch="$2" home="${3:-$HOME}" hook sha line
+  hook="$(git -C "$proj" rev-parse --path-format=absolute --git-common-dir)/forge-hooks/pre-push"
+  sha="$(git -C "$proj" rev-parse "$branch")"
+  line="refs/heads/$branch $sha refs/heads/$branch 0000000000000000000000000000000000000000"
+  ( cd "$proj" && FORGE_BOOTSTRAP=1 HOME="$home" GIT_EXEC_PATH="$lfs_exec" PATH="$lfsbin:$PATH" \
+      bash "$hook" origin "$proj.remote.git" <<<"$line" )
+}
 p="$tmp/push-lfs"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
-check "push in an LFS repository" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+rm -f "$lfsmark"
+check "the gate runs git lfs pre-push in an LFS repository (mock)" run_prepush "$p" main
 check "git lfs pre-push ran with the remote and the refs" grep -q "^pre-push origin" "$lfsmark"
 check "git lfs pre-push received the pushed refs" grep -q "refs/heads/main $(git -C "$p" rev-parse main)" "$lfsmark"
 # A pointer introduced only while RESOLVING A MERGE, with no LFS attribute at the
@@ -608,8 +632,8 @@ git -C "$p" merge -q --no-ff --no-commit feat || true
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 13\n' 0 > "$p/big.bin"
 git -C "$p" add big.bin; git -C "$p" commit -qm "merge feat; pointer added only in the merge"
 lfsmerge_home="$tmp/lfsmerge-home"; mkdir -p "$lfsmerge_home"; rm -f "$lfsmark"
-check "push with a merge-only LFS pointer (no tip attribute)" \
-  env HOME="$lfsmerge_home" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+check "the gate runs git lfs pre-push for a merge-only pointer (no tip attribute)" \
+  run_prepush "$p" main "$lfsmerge_home"
 check "git lfs pre-push ran for the merge-only pointer" grep -q "^pre-push origin" "$lfsmark"
 if [[ $IS_WINDOWS -eq 1 ]]; then
   echo "  skip refuses an LFS push when git-lfs is missing (Windows: git-lfs is bundled with Git for Windows)"
@@ -673,7 +697,7 @@ git -C "$p" switch -qc lfs-branch
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
 git -C "$p" switch -q main # the checkout does not use LFS
 rm -f "$lfsmark"
-check "push an LFS branch from a non-LFS checkout" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin lfs-branch
+check "the gate runs git lfs pre-push for an LFS branch from a non-LFS checkout (mock)" run_prepush "$p" lfs-branch
 check "git lfs pre-push ran for the pushed LFS branch" grep -q "refs/heads/lfs-branch" "$lfsmark"
 
 if command -v git-lfs >/dev/null 2>&1; then
@@ -1002,6 +1026,14 @@ git -C "$clone" checkout -q -b feature
 printf '\n# a clean change\n' >> "$clone/AGENTS.md"
 git -C "$clone" add -A; git -C "$clone" commit -qm "a clean change in a crlf clone"
 check "gated push works from a core.autocrlf=true clone" git -C "$clone" push -q origin feature
+# The clean push above also passes if git SKIPS the hook. Prove the pinned scanner
+# actually ran in the crlf clone: a synthetic-secret push on a fresh branch must be
+# REJECTED by that scanner and must not reach the remote.
+git -C "$clone" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$clone/AGENTS.md"
+git -C "$clone" add -A; git -C "$clone" commit -qm "a synthetic secret in a crlf clone"
+rejects "the pinned scanner in the crlf clone rejects a synthetic secret" "$LEAK" git -C "$clone" push origin feature-leak
+check "the secret-bearing branch never reached the remote (crlf clone)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
 
 # A versioned symlink as the scanner must survive the gate's temporary worktree
 # checkout (git materializes versioned symlinks only with core.symlinks true;
@@ -1017,6 +1049,15 @@ git -C "$p" checkout -q -b feature
 printf '\n# a clean change\n' >> "$p/AGENTS.md"
 git -C "$p" add -A; git -C "$p" commit -qm "a clean change over the symlinked scanner"
 check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
+# A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
+# git could skip the hook. Push a synthetic secret on a fresh branch and require
+# that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
+# remote.
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
+rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null

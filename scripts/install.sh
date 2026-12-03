@@ -105,12 +105,45 @@ copy_file() {
 
 # The forge's LF rules live in a marked block so merging stays idempotent.
 GA_START="# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>"
+GA_END="# <<< AI-dev-forge <<<"
+# The forge's own files whose line endings the managed block pins to LF, and
+# whose EFFECTIVE attribute the installer verifies after merging.
+GA_FILES=(scripts/check.sh scripts/check_secrets.sh scripts/trust-scanner.sh .githooks/pre-push)
+
+# ga_strip_block <file>: print <file> with any managed block removed (from the
+# first GA_START line through the next GA_END line, inclusive). A block with no
+# closing GA_END — a partial write or a hand-deleted end marker — is stripped to
+# end of file, so repair below replaces it wholesale.
+ga_strip_block() {
+  awk -v s="$GA_START" -v e="$GA_END" '
+    $0 == s { inblock = 1; next }
+    inblock && $0 == e { inblock = 0; next }
+    inblock { next }
+    { print }
+  ' "$1"
+}
+# ga_block_is_current <file> <src>: true only when <file> contains a COMPLETE
+# managed block (GA_START ... GA_END) byte-identical to <src>. A partial block
+# (start present, no end) or one whose rules drift from <src> is NOT current, so
+# the caller repairs it instead of reporting "already present".
+ga_block_is_current() {
+  local cur
+  cur="$(awk -v s="$GA_START" -v e="$GA_END" '
+    $0 == s { inblock = 1 }
+    inblock { print }
+    inblock && $0 == e { exit }
+  ' "$1")"
+  [[ -n "$cur" && "$cur" == *"$GA_END" ]] || return 1
+  [[ "$cur" == "$(cat "$2")" ]]
+}
 # merge_gitattributes: ensure the forge's LF rules are present in the target's
 # .gitattributes WITHOUT overwriting any existing attributes. The gate is shell,
 # so these LF rules are what keep a Windows checkout (core.autocrlf=true) from
 # rewriting the scripts and hooks to CRLF and silently breaking it. The rules sit
-# in a marked block, so re-running appends them exactly once and a project's own
-# rules around them are left untouched.
+# in a marked block: a complete, current block is left untouched; an incomplete or
+# stale one is repaired atomically (strip it, re-append the canonical block, write
+# via a temp file and rename), so a partial write or a hand-removed rule can no
+# longer leave the file unprotected while a reinstall reports it already present.
 merge_gitattributes() {
   local dest="$TARGET/.gitattributes" src="$FORGE_DIR/template/.gitattributes"
   file_slot "$dest"
@@ -122,23 +155,66 @@ merge_gitattributes() {
     fi
     run rm -f "$dest"
   fi
-  if [[ -f "$dest" ]] && grep -qF "$GA_START" "$dest" 2>/dev/null; then
+  if [[ -f "$dest" ]] && ga_block_is_current "$dest" "$src"; then
     echo "  ok      .gitattributes (forge LF rules already present)"
     return
   fi
+  local has_marker=0
+  [[ -f "$dest" ]] && grep -qF "$GA_START" "$dest" 2>/dev/null && has_marker=1
   if [[ $DRY_RUN -eq 1 ]]; then
-    if [[ -f "$dest" ]]; then echo "  [dry-run] append the forge LF rules to .gitattributes"
+    if [[ $has_marker -eq 1 ]]; then echo "  [dry-run] repair the forge LF managed block in .gitattributes"
+    elif [[ -f "$dest" ]]; then echo "  [dry-run] append the forge LF rules to .gitattributes"
     else echo "  [dry-run] create .gitattributes with the forge LF rules"; fi
     return
   fi
   if [[ -f "$dest" ]]; then
-    # Keep every existing line; append the managed block after a blank separator.
-    { printf '\n'; cat "$src"; } >> "$dest"
-    echo "  update  .gitattributes (appended the forge LF rules)"
+    local tmp
+    tmp="$(mktemp "$TARGET/.gitattributes.XXXXXX")" || exit 1
+    # Strip any existing managed block (complete or partial) and drop only the
+    # trailing blank lines it leaves, keeping the user's own lines and their
+    # internal spacing, then re-append one separator and the canonical block.
+    ga_strip_block "$dest" | awk '
+      { lines[NR] = $0 }
+      END {
+        last = NR
+        while (last > 0 && lines[last] ~ /^[[:space:]]*$/) last--
+        for (i = 1; i <= last; i++) print lines[i]
+      }' >"$tmp"
+    # Separator only when kept lines remain above the block (never read and write
+    # $tmp in one pipeline).
+    if [[ -s "$tmp" ]]; then printf '\n' >>"$tmp"; fi
+    cat "$src" >>"$tmp"
+    mv -f "$tmp" "$dest"
+    if [[ $has_marker -eq 1 ]]; then echo "  update  .gitattributes (repaired the forge LF managed block)"
+    else echo "  update  .gitattributes (appended the forge LF rules)"; fi
   else
     mkdir -p "$(dirname "$dest")"
     cat "$src" > "$dest"
     echo "  write   .gitattributes"
+  fi
+}
+
+# check_gitattributes_effective: after merging, the managed block pins the forge's
+# own files to eol=lf, but a nested .gitattributes (e.g. scripts/.gitattributes)
+# or a project rule can still override the EFFECTIVE attribute back to CRLF/unset.
+# The installer does not resolve such conflicts; it reports them so they are not
+# silent. git check-attr reads .gitattributes without needing the files tracked.
+check_gitattributes_effective() {
+  command -v git >/dev/null 2>&1 || return 0
+  git -C "$TARGET" rev-parse --git-dir >/dev/null 2>&1 || return 0
+  local conflicts=() f eol
+  for f in "${GA_FILES[@]}"; do
+    [[ -e "$TARGET/$f" ]] || continue
+    eol="$(git -C "$TARGET" check-attr eol -- "$f" 2>/dev/null | sed 's/.*: eol: //')"
+    [[ "$eol" == "lf" ]] || conflicts+=("$f (eol: ${eol:-unspecified})")
+  done
+  if [[ ${#conflicts[@]} -gt 0 ]]; then
+    echo
+    echo "WARNING: the forge's LF line-ending policy is overridden for these files by a"
+    echo "  project rule (for example a nested scripts/.gitattributes), so a Windows"
+    echo "  checkout could still rewrite them to CRLF and break the gate:"
+    printf '    %s\n' "${conflicts[@]}"
+    echo "  Resolve the conflict (remove or align the overriding rule), then re-run."
   fi
 }
 
@@ -174,8 +250,11 @@ safe_parents "$TARGET/.claude/skills"
 # the private hook is skipped later anyway): forge-hooks must not be a symlink (a
 # redirect), and forge-hooks/pre-push must be neither a symlink nor a directory
 # (a directory would make the later `mv` drop the hook inside it, silently).
-if pf_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
-  [[ "$pf_common" != /* ]] && pf_common="$TARGET/$pf_common"
+if pf_common="$(git -C "$TARGET" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  # --path-format=absolute returns an already-absolute path, so no manual
+  # prefixing: on a Git-for-Windows linked worktree --git-common-dir can return a
+  # drive path (C:/...) that does not start with '/', and prepending $TARGET to it
+  # would build an invalid path (see install.sh hook-install block below).
   pf_top="$(git -C "$TARGET" rev-parse --show-toplevel 2>/dev/null || true)"
   pf_top="$( [[ -n "$pf_top" ]] && cd "$pf_top" 2>/dev/null && pwd -P || printf '%s' "$pf_top" )"
   if [[ "$pf_top" == "$TARGET" ]]; then
@@ -200,14 +279,20 @@ for rel in "${rules[@]}"; do
 done
 # Line-ending policy for the project: keep the gate's shell scripts and hooks LF.
 merge_gitattributes
+if [[ $DRY_RUN -eq 0 ]]; then
+  check_gitattributes_effective
+fi
 
 # Install the gate as a git-private hook that survives branch switches. The
 # worktree copy (.githooks/pre-push) is the reviewed source for people to read;
 # the hook git actually runs is this private copy, which is always the forge's
 # own gate, so a branch whose tree has no .githooks/ still runs it. Re-run the
 # installer to update it after accepting a new forge version.
-if hook_common="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
-  [[ "$hook_common" != /* ]] && hook_common="$TARGET/$hook_common"
+if hook_common="$(git -C "$TARGET" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  # Ask git for the absolute path directly (--path-format=absolute). Treating only
+  # a leading '/' as absolute breaks on a Git-for-Windows linked worktree, whose
+  # --git-common-dir is a drive path (C:/...): prepending $TARGET then builds an
+  # invalid path and the private hook install fails.
   # Only install the private hook when TARGET is the root of its own worktree.
   # rev-parse discovers an enclosing repository, so installing from a plain
   # subdirectory would otherwise write into the enclosing repo's git dir and
@@ -303,8 +388,7 @@ fi
 # pre-push, so warn about every other active hook it would switch off.
 # The effective hooks directory: a custom core.hooksPath if one is set
 # (husky, lefthook...), otherwise $GIT_COMMON_DIR/hooks.
-if common_dir="$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null)"; then
-  [[ "$common_dir" != /* ]] && common_dir="$TARGET/$common_dir"
+if common_dir="$(git -C "$TARGET" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
   hooks_dir="$(git -C "$TARGET" config --path --get core.hooksPath || true)"
   if [[ -z "$hooks_dir" ]]; then
     hooks_dir="$common_dir/hooks"

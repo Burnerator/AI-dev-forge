@@ -42,18 +42,76 @@ check "hook is executable" test -x "$p/.githooks/pre-push"
 check "check.sh is executable" test -x "$p/scripts/check.sh"
 check "check_secrets.sh is executable" test -x "$p/scripts/check_secrets.sh"
 refuses "check.sh placeholder fails until configured" "$p/scripts/check.sh"
-check "the installed .gitattributes carries the forge LF rules" grep -q '\*\.sh .*eol=lf' "$p/.gitattributes"
+check "the installed .gitattributes pins the forge's own files to LF" grep -q '^/scripts/check_secrets.sh .*eol=lf' "$p/.gitattributes"
+check "the installed .gitattributes does not force every *.sh to LF (scoped)" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
 
 echo ".gitattributes merge preserves existing attributes and is idempotent"
 p="$tmp/ga-existing"; mkdir "$p"
 printf '# project rules\n*.png binary\n' > "$p/.gitattributes"
 "$install" "$p" >/dev/null
 check "keeps the project's own .gitattributes lines" grep -q '^\*\.png binary$' "$p/.gitattributes"
-check "adds the forge LF rule for shell scripts" grep -q '\*\.sh .*eol=lf' "$p/.gitattributes"
+check "adds the forge LF rule scoped to its own scripts" grep -q '^/scripts/check.sh .*eol=lf' "$p/.gitattributes"
 before="$(cat "$p/.gitattributes")"
 "$install" "$p" >/dev/null
 check "a second install does not change .gitattributes" test "$before" = "$(cat "$p/.gitattributes")"
 check "the managed block appears exactly once" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
+
+echo ".gitattributes repairs an incomplete or stale managed block"
+# A partial write or a hand-deleted rule must not leave the file unprotected while
+# a reinstall reports it already present: the installer validates the WHOLE block
+# and repairs an incomplete one atomically.
+p="$tmp/ga-partial"; mkdir "$p"
+"$install" "$p" >/dev/null
+# Drop the end marker and the pre-push rule: a block with no LF protection.
+grep -v '^# <<< AI-dev-forge' "$p/.gitattributes" | grep -v 'pre-push' > "$p/.gitattributes.x" && mv "$p/.gitattributes.x" "$p/.gitattributes"
+check "fixture: the block is now incomplete (no end marker)" test -z "$(grep -F '# <<< AI-dev-forge' "$p/.gitattributes")"
+out="$("$install" "$p")"
+check "a reinstall repairs an incomplete block (not 'already present')" grep -q 'repaired the forge LF managed block' <<<"$out"
+check "the end marker is restored" grep -qF '# <<< AI-dev-forge <<<' "$p/.gitattributes"
+check "the pre-push LF rule is restored" grep -q '^/.githooks/pre-push .*eol=lf' "$p/.gitattributes"
+check "exactly one managed block after repair" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
+# A stale block (old, broad *.sh rule) is brought up to the current scoped rules.
+p="$tmp/ga-stale"; mkdir "$p"
+printf '%s\n' '# user rule' '*.md text' \
+  '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
+  '*.sh text eol=lf' \
+  '# <<< AI-dev-forge <<<' > "$p/.gitattributes"
+out="$("$install" "$p")"
+check "a reinstall brings a stale managed block up to date" grep -q 'repaired the forge LF managed block' <<<"$out"
+check "the stale broad *.sh rule is gone after the upgrade" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
+check "scoped forge rules are present after the upgrade" grep -q '^/scripts/trust-scanner.sh .*eol=lf' "$p/.gitattributes"
+check "the user's own lines survive the repair" grep -q '^\*\.md text$' "$p/.gitattributes"
+
+echo ".gitattributes rules are scoped to the forge's files, conflicts reported"
+p="$tmp/ga-scope"; mkdir "$p"; git -C "$p" init -q
+"$install" "$p" >/dev/null
+check "the forge pins its own scanner to LF (effective attr)" test "$(git -C "$p" check-attr eol -- scripts/check_secrets.sh | sed 's/.*eol: //')" = lf
+check "a non-forge *.sh is NOT forced to LF (scoped rules)" test "$(git -C "$p" check-attr eol -- some/other.sh | sed 's/.*eol: //')" = unspecified
+# A nested .gitattributes overriding the policy must be reported, not silent.
+p="$tmp/ga-conflict"; mkdir "$p"; git -C "$p" init -q
+"$install" "$p" >/dev/null
+mkdir -p "$p/scripts"; printf '*.sh eol=crlf\n' > "$p/scripts/.gitattributes"
+out="$("$install" "$p")"
+check "warns when a nested .gitattributes overrides the LF policy" grep -q "LF line-ending policy is overridden" <<<"$out"
+check "names the overridden forge file and its effective eol" grep -q 'scripts/check_secrets.sh (eol: crlf)' <<<"$out"
+p="$tmp/ga-noconflict"; mkdir "$p"; git -C "$p" init -q
+out="$("$install" "$p")"
+check "no conflict warning when nothing overrides the policy" test -z "$(grep 'LF line-ending policy is overridden' <<<"$out")"
+
+echo "installs from a linked worktree (git-common-dir can be a drive path on Windows)"
+# The installer must ask git for the ABSOLUTE common dir (--path-format=absolute)
+# rather than treating only a leading '/' as absolute: on a Git-for-Windows linked
+# worktree --git-common-dir returns C:/..., which the old prefixing broke. Here the
+# private hook must land in the MAIN repo's common git dir, not under the worktree.
+p="$tmp/lw-main"; mkdir "$p"; git -C "$p" init -q -b main
+git -C "$p" config user.email "1+t@users.noreply.github.com"; git -C "$p" config user.name t
+git -C "$p" commit -q --allow-empty -m init
+wt="$tmp/lw-linked"; git -C "$p" worktree add -q "$wt" >/dev/null 2>&1
+out="$("$install" "$wt")"
+check "treats the linked worktree as a worktree root (no subdirectory warning)" test -z "$(grep 'not the root of a git worktree' <<<"$out")"
+check "installs the private gate into the common git dir from a linked worktree" test -f "$p/.git/forge-hooks/pre-push"
+check "the linked-worktree gate is the forge's own gate (bytes)" cmp -s "$forge/template/.githooks/pre-push" "$p/.git/forge-hooks/pre-push"
+check "the private gate is not written under the linked worktree itself" test ! -e "$wt/.git/forge-hooks"
 
 mkdir -p "$tmp/steps"; steps="$("$install" "$tmp/steps" | sed -n '/Next steps/,$p')"
 check "next steps: bootstrap push comes before pinning" test "$(grep -n 'FORGE_BOOTSTRAP=1' <<<"$steps" | head -1 | cut -d: -f1)" -lt "$(grep -n 'trust-scanner.sh' <<<"$steps" | head -1 | cut -d: -f1)"
