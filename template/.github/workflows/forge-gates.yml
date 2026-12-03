@@ -53,8 +53,11 @@ jobs:
           curl -sSfL -o "$d/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
           (cd "$d" && echo "${GITLEAKS_SHA256}  $f" | sha256sum -c - && tar -xzf "$f" gitleaks)
           sudo install -m 0755 "$d/gitleaks" /usr/local/bin/gitleaks
+      # Run the scanner honoring its shebang when it is executable; fall back to
+      # bash only for a non-executable (100644) script — committed on Windows, where
+      # git cannot record +x — which a POSIX runner would otherwise refuse to exec.
       - name: Secrets gate (history of the commit under test only)
-        run: bash ./scripts/check_secrets.sh --only HEAD
+        run: if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi
       # A known-format token in a branch or lightweight-tag NAME reaches the remote
       # too, and the history/object scans never see it. Reuse the exact detection
       # the local pre-push hook applies to ref names (check_secrets.sh --refs-file),
@@ -68,14 +71,14 @@ jobs:
           # forge-test: ref-name scan (extracted and run by tests/test_gates.sh)
           rnf="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/refname.XXXXXX")"
           printf '%s\n' "$GITHUB_REF" >"$rnf"
-          bash ./scripts/check_secrets.sh --refs-file "$rnf"
+          if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --refs-file "$rnf"; else bash ./scripts/check_secrets.sh --refs-file "$rnf"; fi
       - name: Secrets gate on the pushed tag (message and tagger identity)
         if: github.ref_type == 'tag'
         env:
           # The object the push event reported; the gate fails if the fetched
           # tag is a different object (the tag moved).
           PUSHED_OBJECT: ${{ github.event.after }}
-        run: bash ./scripts/check_secrets.sh --tag refs/forge/pushed-tag "$PUSHED_OBJECT"
+        run: if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --tag refs/forge/pushed-tag "$PUSHED_OBJECT"; else bash ./scripts/check_secrets.sh --tag refs/forge/pushed-tag "$PUSHED_OBJECT"; fi
 
   checks:
     runs-on: ubuntu-latest
@@ -84,5 +87,8 @@ jobs:
         with:
           persist-credentials: false # check.sh is PR-controlled code
       # TODO: set up your toolchain here (actions/setup-python, actions/setup-node, ...).
+      # Run check.sh directly when it is executable, honoring its shebang (so a
+      # '#!/bin/bash -e' script that fails mid-way is not turned into a pass); fall
+      # back to bash only for a non-executable (100644) check.sh.
       - name: Quality gate
-        run: bash ./scripts/check.sh
+        run: if [ -x ./scripts/check.sh ]; then ./scripts/check.sh; else bash ./scripts/check.sh; fi

@@ -76,11 +76,18 @@ safe_parents() {
   done
 }
 
-# file_slot <dest>: the destination of a file must not be a real directory.
+# file_slot <dest>: the destination of a file must not be a real directory, and
+# must not be a special file (FIFO, device, socket). A FIFO would otherwise reach
+# the create/copy path and block the write (no reader), hanging the installer after
+# it has already copied other files.
 file_slot() {
   safe_parents "$1"
   if [[ -d "$1" && ! -L "$1" ]]; then
     echo "ERROR: ${1#"$TARGET"/} is a directory where a file is expected; nothing was installed." >&2
+    exit 1
+  fi
+  if [[ -e "$1" && ! -L "$1" && ! -f "$1" && ! -d "$1" ]]; then
+    echo "ERROR: ${1#"$TARGET"/} is a special file (FIFO/device/socket), not a regular file; nothing was installed." >&2
     exit 1
   fi
 }
@@ -155,19 +162,24 @@ ga_block_state() {
     }
   ' "$1"
 }
-# file_mode <path>: the file permission bits in octal, portably (BSD/macOS stat
-# first, then GNU stat as on Linux and Git Bash). Empty if neither is available.
+# file_mode <path>: the file permission bits in octal, portably. GNU stat uses
+# -c '%a' (Linux, Git Bash); BSD/macOS stat uses -f '%Lp'. GNU's -f means
+# --file-system (not failure), so try -c FIRST, then -f, and accept only an octal
+# result so a stray format string is never used as a mode. Empty if neither works.
 file_mode() {
-  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null || true
+  local m
+  m="$(stat -c '%a' "$1" 2>/dev/null)" || m="$(stat -f '%Lp' "$1" 2>/dev/null)" || return 0
+  [[ "$m" =~ ^[0-7]+$ ]] && printf '%s' "$m"
 }
 # merge_gitattributes: ensure the forge's LF rules are present in the target's
 # .gitattributes WITHOUT overwriting any existing attributes. The gate is shell,
 # so these LF rules are what keep a Windows checkout (core.autocrlf=true) from
 # rewriting the scripts and hooks to CRLF and silently breaking it. The rules sit
 # in a marked block. Exactly ONE well-formed block that drifts from the canonical
-# one (a stale or hand-edited rule) is repaired atomically (strip exactly the
-# block, re-append the canonical one, write via a temp file and rename that keeps
-# the file's existing permissions). A DAMAGED layout — an unclosed block, a stray
+# one (a stale or hand-edited rule) is repaired atomically: the block is replaced
+# IN PLACE (it keeps its position, so a project rule after it keeps its precedence),
+# written via a temp file and rename that keeps the file's existing permissions.
+# A DAMAGED layout — an unclosed block, a stray
 # end marker, or duplicate/nested blocks — is NOT auto-repaired: the forge's extent
 # cannot be told from the user's own rules, so stripping could delete them; the
 # file is left untouched and a warning asks to fix the markers.

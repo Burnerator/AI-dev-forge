@@ -353,12 +353,14 @@ check "CI's ref-name scan does not echo the token" test -z "$(grep -F "$ci_tok" 
 # gets green checks (the local hook still catches it, but CI is the backstop).
 check "the forge's own CI scans the pushed ref name" \
   grep -q 'check_secrets.sh --refs-file' "$forge/.github/workflows/ci.yml"
-# The shipped workflow must run the scanner via bash, not ./scripts/..., so a
-# project with a 100644 scanner (Windows / core.fileMode=false) does not fail a
-# POSIX CI runner with Permission denied (the hook already invokes it via bash).
-check "the shipped workflow runs the HEAD scan via bash" grep -q 'run: bash \./scripts/check_secrets\.sh --only HEAD' "$wf"
-check "the shipped workflow runs the ref-name scan via bash" grep -q 'bash \./scripts/check_secrets\.sh --refs-file' "$wf"
-check "the shipped workflow runs the tag scan via bash" grep -q 'bash \./scripts/check_secrets\.sh --tag' "$wf"
+# The shipped workflow must run the scanner honoring its shebang when executable
+# and fall back to bash only for a non-executable (100644) script, so a project
+# that commits its scripts 100644 on Windows does not fail a POSIX CI runner with
+# Permission denied (same conditional the hook uses via run_script).
+check "the shipped workflow guards the HEAD scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --only HEAD' "$wf"
+check "the shipped workflow guards the ref-name scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --refs-file' "$wf"
+check "the shipped workflow guards the tag scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --tag' "$wf"
+check "the shipped workflow guards check.sh with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check\.sh \].*else bash \./scripts/check\.sh' "$wf"
 p="$tmp/ci-mode644"; new_project "$p"
 git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
 git -C "$p" commit -qm "scanner recorded 100644"
@@ -366,7 +368,9 @@ git -C "$p" config core.fileMode false
 check "fixture: the scanner is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check_secrets.sh | awk '{print $1}')" = 100644
 m="$tmp/ci-mode644.co"; git clone -q "$p" "$m" >/dev/null 2>&1
 check "a 100644 scanner is materialized without +x in a fresh checkout" test ! -x "$m/scripts/check_secrets.sh"
-check "the workflow's HEAD scan runs a 100644 scanner via bash" bash -c "cd '$m' && bash ./scripts/check_secrets.sh --only HEAD"
+# Run the workflow's own HEAD-scan command (the -x guard falls back to bash here).
+check "the workflow's HEAD scan runs a 100644 scanner via its bash fallback" \
+  bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
@@ -1023,6 +1027,29 @@ printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
 git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret with a 100644 scanner"
 rejects "the 100644 scanner still rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
 check "the secret-bearing branch never reached the remote (100644 scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+
+# The quality gate must honor an EXECUTABLE check.sh's shebang (interpreter and
+# its flags). A '#!/bin/bash -e' script whose command fails mid-way must fail the
+# push; a blanket `bash check.sh` would drop the -e and let a trailing successful
+# command rescue it. The hook runs an executable script directly for this reason.
+p="$tmp/check-shebang-e"; new_project "$p"
+printf '#!/bin/bash -e\nfalse\necho reached-the-end\n' > "$p/scripts/check.sh"; chmod +x "$p/scripts/check.sh"
+git -C "$p" add -A; git -C "$p" commit -qm "check.sh relies on its shebang -e"
+chk_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1 || true)"
+check "an executable check.sh runs directly (shebang -e honored) and fails the push" grep -q "checks failed" <<<"$chk_out"
+check "shebang -e stopped check.sh before its last line (not run under plain bash)" test -z "$(grep -F reached-the-end <<<"$chk_out")"
+check "a failing shebang-e check.sh did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/main
+# A NON-executable (100644) check.sh (Windows / core.fileMode=false) must still be
+# RUN — via bash — and its failure must block the push: a clean push alone would
+# pass even if check.sh were skipped, so a failing one proves it actually runs.
+p="$tmp/check-100644-fail"; new_project "$p"
+printf '#!/usr/bin/env bash\nexit 7\n' > "$p/scripts/check.sh"
+git -C "$p" add -A; git -C "$p" update-index --chmod=-x scripts/check.sh; git -C "$p" config core.fileMode false
+git -C "$p" commit -qm "a 100644 check.sh that fails"
+check "fixture: check.sh is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check.sh | awk '{print $1}')" = 100644
+chk_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1 || true)"
+check "a non-executable 100644 check.sh is still run (via bash) and fails the push" grep -q "checks failed" <<<"$chk_out"
+check "the failing 100644 check.sh blocked the push (no remote ref)" no_remote_ref "$p.remote.git" refs/heads/main
 
 echo "line endings and versioned symlinks (cross-platform)"
 # The gate's temporary checkout forces core.autocrlf=false and core.eol=lf, so a

@@ -159,6 +159,19 @@ materialize_lfs() {
   git -C "$1" lfs checkout >/dev/null 2>&1 || true
 }
 
+# run_script <path> [args...]: run a gate script HONORING its shebang (interpreter
+# and any flags, e.g. '#!/bin/bash -e') when it is executable — the normal POSIX
+# case. Only when it is NOT executable — a 100644 blob on a Windows checkout, or on
+# a POSIX checkout where core.fileMode=false let trust-scanner accept a 100644
+# scanner — fall back to `bash`, the one interpreter the forge's scripts use, so
+# the gate still runs instead of failing with Permission denied. Running an
+# executable directly means a check.sh that fails mid-script under `set -e` is
+# never turned into a passing push.
+run_script() {
+  local s="$1"; shift
+  if [[ -x "$s" ]]; then "$s" "$@"; else bash "$s" "$@"; fi
+}
+
 # Read what is being pushed before running any gate.
 shas=()
 ref_names=() # names of refs being created/updated (not deletions), to scan for secrets
@@ -312,12 +325,11 @@ else
     echo "pre-push: the checked-out scanner differs from the pinned commit's bytes; push aborted." >&2
     exit 1
   fi
-  # Run the scanner via bash, never as ./scripts/check_secrets.sh: trust-scanner
-  # accepts a 100644 scanner when core.fileMode=false (Windows cannot record the
-  # executable bit), but on a POSIX filesystem that honors permissions git then
-  # materializes it without +x, so a direct ./ invocation would fail. bash runs it
-  # regardless of the mode (the scanner is always a bash script).
-  if ! (cd "$wt" && bash ./scripts/check_secrets.sh "${shas[@]}"); then
+  # run_script honors the scanner's shebang when it is executable, and only falls
+  # back to bash when it is not (a 100644 scanner, which trust-scanner accepts when
+  # core.fileMode=false since Windows cannot record +x); a direct ./ invocation
+  # would otherwise fail with Permission denied on a POSIX checkout.
+  if ! (cd "$wt" && run_script ./scripts/check_secrets.sh "${shas[@]}"); then
     echo "pre-push: secrets gate failed, push aborted." >&2
     exit 1
   fi
@@ -337,7 +349,7 @@ for sha in "${shas[@]}"; do
   [[ -z "$scan_wt" ]] && scan_wt="$wt" # bootstrap: scan ref names with a pushed tip's rules
   if [[ $bootstrap -eq 1 ]]; then
     echo "pre-push: secrets gate on ${sha:0:12} (its committed scanner)..."
-    if ! (cd "$wt" && bash ./scripts/check_secrets.sh "${shas[@]}"); then
+    if ! (cd "$wt" && run_script ./scripts/check_secrets.sh "${shas[@]}"); then
       echo "pre-push: secrets gate failed, push aborted." >&2
       exit 1
     fi
@@ -354,7 +366,7 @@ if [[ ${#ref_names[@]} -gt 0 && -n "$scan_wt" ]]; then
   rn_file="$(mktemp "${TMPDIR:-/tmp}/prepush-refnames.XXXXXX")" || exit 1
   lfs_tmp+=("$rn_file")
   printf '%s\n' "${ref_names[@]}" >"$rn_file"
-  if ! (cd "$scan_wt" && bash ./scripts/check_secrets.sh --refs-file "$rn_file"); then
+  if ! (cd "$scan_wt" && run_script ./scripts/check_secrets.sh --refs-file "$rn_file"); then
     echo "pre-push: a pushed ref name contains a secret, push aborted." >&2
     exit 1
   fi
@@ -367,11 +379,12 @@ for i in "${!shas[@]}"; do
   wt="${sha_wts[$i]}"
   echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
   materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
-  # Run via bash (the forge ships check.sh as a bash script), not ./scripts/check.sh:
-  # a project that records its scripts 100644 (Windows / core.fileMode=false) passes
-  # the secrets gate but a direct ./ invocation would fail on a POSIX checkout with
-  # Permission denied, same as the scanner above.
-  if ! (cd "$wt" && bash ./scripts/check.sh); then
+  # run_script runs check.sh directly when it is executable, honoring its shebang
+  # (interpreter and flags like '#!/bin/bash -e'), so a failure mid-script is never
+  # turned into a passing push; it falls back to bash only for a non-executable
+  # (100644) check.sh, which would otherwise fail with Permission denied on a POSIX
+  # checkout after passing the secrets gate.
+  if ! (cd "$wt" && run_script ./scripts/check.sh); then
     echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
     exit 1
   fi

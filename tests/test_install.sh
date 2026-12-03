@@ -111,7 +111,7 @@ check "a foreign *.sh is not forced to LF after the CRLF repair (effective attr)
 # existing file's permissions, or a group/other-readable .gitattributes would
 # become owner-only in a shared checkout. Compare before/after so the invariant
 # holds whatever mode bits the platform records.
-gmode() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null; }
+gmode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; } # GNU -c first (GNU -f means --file-system)
 p="$tmp/ga-mode"; mkdir "$p"
 printf '%s\n' '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
   '*.sh text eol=lf' '# <<< AI-dev-forge <<<' > "$p/.gitattributes" # stale -> forces a repair
@@ -333,6 +333,17 @@ p="$tmp/file-parent"; mkdir "$p"; echo "mine" > "$p/AGENTS.md"; echo "not a dir"
 tree_before="$(snapshot "$p")"
 refuses "rejects a regular file where a directory is needed" "$install" --force "$p"
 check "nothing changed (file parent)" test "$(snapshot "$p")" = "$tree_before"
+# A special file (FIFO) where .gitattributes belongs must be refused in preflight,
+# before any copy: the create/copy path would otherwise block writing to it.
+p="$tmp/fifo-slot"; mkdir "$p"; echo "mine" > "$p/AGENTS.md"
+if mkfifo "$p/.gitattributes" 2>/dev/null; then
+  refuses "refuses a FIFO where .gitattributes belongs" "$install" --force "$p"
+  check "nothing installed past a special-file .gitattributes (preflight)" test "$(cat "$p/AGENTS.md")" = mine
+  rm -f "$p/.gitattributes"
+else
+  echo "  skip FIFO .gitattributes preflight (mkfifo unavailable)"
+fi
+
 p="$tmp/dir-slot"; mkdir -p "$p/CLAUDE.md"; echo "mine" > "$p/AGENTS.md"
 tree_before="$(snapshot "$p")"
 refuses "rejects a directory where a file is expected" "$install" --force "$p"
