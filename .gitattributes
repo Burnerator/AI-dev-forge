@@ -6,6 +6,7 @@
 *.sh                          text eol=lf
 /.githooks/pre-push           text eol=lf
 /template/.githooks/pre-push  text eol=lf
+/template/.gitattributes      text eol=lf
 
 # Binary assets: never convert.
 *.png  binary

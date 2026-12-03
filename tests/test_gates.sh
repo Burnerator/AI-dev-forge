@@ -64,6 +64,10 @@ new_project() {
   git -C "$p" config user.name test
   git -C "$p" config user.email "1+test@users.noreply.github.com"
   git -C "$p" config commit.gpgsign false
+  # Materialize versioned symlinks as real links (git init may default this to
+  # false on Windows); several cases commit a symlinked scanner and the gate must
+  # resolve it. A no-op where symlinks already work (Linux/macOS).
+  git -C "$p" config core.symlinks true
   "$forge/scripts/install.sh" "$p" >/dev/null
   printf '#!/usr/bin/env bash\necho "checks ok"\n' > "$p/scripts/check.sh"
   # Enable the gate via the git-private hooks dir the installer wrote (Option B:
@@ -952,13 +956,67 @@ git -C "$p" add -A; git -C "$p" commit -qm "escape through a linked directory"
 rejects "refuses an escape through a linked directory" "outside the repository|not tracked" trust "$p" --yes HEAD
 check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
-if [[ $IS_WINDOWS -eq 1 ]]; then
-  echo "  skip refuses a scanner that is not a tracked executable (Windows: git does not record the executable bit)"
-else
-  p="$tmp/trust-noexec"; new_project "$p"
-  chmod -x "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "not executable"
-  rejects "refuses a scanner that is not a tracked executable" "tracked executable" trust "$p" --yes HEAD
-fi
+# The scanner's tracked mode must be recorded as 100644 deterministically (not by
+# chmod, whose effect depends on the OS recording the +x bit), so the check is
+# exercised on every platform: with core.fileMode=true a 100644 scanner is a red
+# flag and refused; with core.fileMode=false (Windows, where git cannot record
+# +x) the same 100644 scanner is accepted.
+p="$tmp/trust-mode"; new_project "$p"
+git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
+git -C "$p" commit -qm "scanner recorded as 100644"
+git -C "$p" config core.fileMode true
+rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
+git -C "$p" config core.fileMode false
+check "accepts a 100644 scanner when core.fileMode is false" trust "$p" --yes HEAD
+
+echo "line endings and versioned symlinks (cross-platform)"
+# The gate's temporary checkout forces core.autocrlf=false and core.eol=lf, so a
+# project set to core.autocrlf=true cannot make the scanner be read as
+# CRLF-converted bytes. That checkout ignores .gitattributes (empty attr source),
+# so these -c overrides are the only thing between autocrlf and the scanner: drop
+# either and verify_raw sees bytes that differ from the commit and rejects this push.
+p="$tmp/autocrlf-gate"; new_project "$p"
+git -C "$p" config core.autocrlf true
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change under core.autocrlf=true"
+check "push with core.autocrlf=true keeps the scanner's committed bytes" git -C "$p" push -q origin feature
+
+# A project installed by the forge carries LF rules in .gitattributes, so a clone
+# with core.autocrlf=true (a Windows developer's default) keeps the gate's shell
+# scripts LF — bash would choke on a CRLF shebang — and a gated push still works.
+p="$tmp/crlf-src"; new_project "$p"
+bootstrap_push "$p" main
+clone="$tmp/crlf-clone"
+git clone -q -c core.autocrlf=true "$p.remote.git" "$clone"
+git -C "$clone" config user.name test
+git -C "$clone" config user.email "1+test@users.noreply.github.com"
+git -C "$clone" config commit.gpgsign false
+check "the installed .gitattributes is cloned" test -f "$clone/.gitattributes"
+check "cloned scanner stays LF despite autocrlf=true" test -z "$(tr -dc '\r' < "$clone/scripts/check_secrets.sh")"
+"$forge/scripts/install.sh" "$clone" >/dev/null
+git -C "$clone" config core.hooksPath "$(git -C "$clone" rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
+git -C "$clone" config forge.trustedCommit "$(git -C "$clone" rev-parse HEAD)"
+git -C "$clone" checkout -q -b feature
+printf '\n# a clean change\n' >> "$clone/AGENTS.md"
+git -C "$clone" add -A; git -C "$clone" commit -qm "a clean change in a crlf clone"
+check "gated push works from a core.autocrlf=true clone" git -C "$clone" push -q origin feature
+
+# A versioned symlink as the scanner must survive the gate's temporary worktree
+# checkout (git materializes versioned symlinks only with core.symlinks true;
+# Windows needs it set) so the hook resolves and runs the real scanner through it.
+p="$tmp/symlink-scanner"; new_project "$p"
+mkdir -p "$p/real"
+git -C "$p" mv scripts/check_secrets.sh real/check_secrets.sh
+ln -s ../real/check_secrets.sh "$p/scripts/check_secrets.sh"
+git -C "$p" add -A; git -C "$p" commit -qm "scanner as a versioned symlink"
+check "the scanner is committed as a symlink" test "$(git -C "$p" ls-tree HEAD -- scripts/check_secrets.sh | awk '{print $1}')" = 120000
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change over the symlinked scanner"
+check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null

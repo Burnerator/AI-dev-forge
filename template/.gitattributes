@@ -1,0 +1,8 @@
+# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>
+# The gate is shell: its scripts and the git hooks MUST stay LF. On a Windows
+# checkout with core.autocrlf=true they would otherwise be rewritten to CRLF, and
+# bash fails on the \r (in the shebang and in the code), silently disabling the
+# gate. These rules force LF for the gate's executables regardless of autocrlf.
+*.sh                 text eol=lf
+/.githooks/pre-push  text eol=lf
+# <<< AI-dev-forge <<<

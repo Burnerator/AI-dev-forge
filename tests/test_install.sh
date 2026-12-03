@@ -26,7 +26,7 @@ else _sha() { local f; for f in "$@"; do printf '%s  %s\n' "$(git hash-object "$
 fi
 snapshot() { (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do _sha "$f"; done; find . -type l -exec readlink {} \;); }
 
-expected=(AGENTS.md CLAUDE.md .mcp.json .vscode/mcp.json .githooks/pre-push
+expected=(AGENTS.md CLAUDE.md .mcp.json .vscode/mcp.json .gitattributes .githooks/pre-push
   scripts/check.sh scripts/check_secrets.sh .github/workflows/forge-gates.yml
   .github/pull_request_template.md .agents/skills/code-review/SKILL.md
   .agents/skills/commit-message/SKILL.md .agents/skills/open-pull-request/SKILL.md)
@@ -42,6 +42,18 @@ check "hook is executable" test -x "$p/.githooks/pre-push"
 check "check.sh is executable" test -x "$p/scripts/check.sh"
 check "check_secrets.sh is executable" test -x "$p/scripts/check_secrets.sh"
 refuses "check.sh placeholder fails until configured" "$p/scripts/check.sh"
+check "the installed .gitattributes carries the forge LF rules" grep -q '\*\.sh .*eol=lf' "$p/.gitattributes"
+
+echo ".gitattributes merge preserves existing attributes and is idempotent"
+p="$tmp/ga-existing"; mkdir "$p"
+printf '# project rules\n*.png binary\n' > "$p/.gitattributes"
+"$install" "$p" >/dev/null
+check "keeps the project's own .gitattributes lines" grep -q '^\*\.png binary$' "$p/.gitattributes"
+check "adds the forge LF rule for shell scripts" grep -q '\*\.sh .*eol=lf' "$p/.gitattributes"
+before="$(cat "$p/.gitattributes")"
+"$install" "$p" >/dev/null
+check "a second install does not change .gitattributes" test "$before" = "$(cat "$p/.gitattributes")"
+check "the managed block appears exactly once" test "$(grep -c 'AI-dev-forge (managed block' "$p/.gitattributes")" = 1
 
 mkdir -p "$tmp/steps"; steps="$("$install" "$tmp/steps" | sed -n '/Next steps/,$p')"
 check "next steps: bootstrap push comes before pinning" test "$(grep -n 'FORGE_BOOTSTRAP=1' <<<"$steps" | head -1 | cut -d: -f1)" -lt "$(grep -n 'trust-scanner.sh' <<<"$steps" | head -1 | cut -d: -f1)"

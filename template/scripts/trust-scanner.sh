@@ -12,6 +12,12 @@ export GIT_NO_REPLACE_OBJECTS=1
 # Legacy grafts (.git/info/grafts) could rewrite the ancestry the scans walk
 # while a push still sends the real history: ignore them.
 export GIT_GRAFT_FILE=/nonexistent/forge-ignores-grafts # a path that never exists; /dev/null would count as a graft file
+# Git Bash on Windows stores a versioned symlink's target with the platform's
+# path semantics: '\' separators and, for an absolute link, a 'C:' drive letter.
+# A git tree always uses '/', so we normalize the target to '/' before walking it
+# and reject a drive-letter/UNC absolute the same as a leading '/'. Both are gated
+# to Windows so a (legal) POSIX file name containing '\' or ':' keeps its meaning.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) _win=1 ;; *) _win=0 ;; esac
 
 yes=0
 if [[ "${1:-}" == "--yes" ]]; then yes=1; shift; fi
@@ -81,7 +87,16 @@ resolve() {
       case "$target" in
         *$'\n'*|*$'\r'*) echo "ERROR: $start links through a target containing a newline or CR; refusing to pin." >&2; return 1 ;;
       esac
+      # Windows: '\' is always a separator (never a file-name byte), so a legit
+      # in-repo target like '..\real\x' walks correctly once mapped to '/'.
+      [[ $_win -eq 1 ]] && target="${target//\\//}"
       if [[ "$target" == /* ]]; then
+        echo "ERROR: $start links outside the repository ($target)." >&2
+        return 1
+      fi
+      # A Windows absolute target (drive letter 'C:/...' or UNC '//host/...') also
+      # leaves the repository; the '//' form is already caught by the '/*' above.
+      if [[ $_win -eq 1 && "$target" == [A-Za-z]:* ]]; then
         echo "ERROR: $start links outside the repository ($target)." >&2
         return 1
       fi

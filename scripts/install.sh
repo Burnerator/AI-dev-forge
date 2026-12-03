@@ -103,12 +103,52 @@ copy_file() {
   echo "  write   ${dest#"$TARGET"/}"
 }
 
+# The forge's LF rules live in a marked block so merging stays idempotent.
+GA_START="# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>"
+# merge_gitattributes: ensure the forge's LF rules are present in the target's
+# .gitattributes WITHOUT overwriting any existing attributes. The gate is shell,
+# so these LF rules are what keep a Windows checkout (core.autocrlf=true) from
+# rewriting the scripts and hooks to CRLF and silently breaking it. The rules sit
+# in a marked block, so re-running appends them exactly once and a project's own
+# rules around them are left untouched.
+merge_gitattributes() {
+  local dest="$TARGET/.gitattributes" src="$FORGE_DIR/template/.gitattributes"
+  file_slot "$dest"
+  if [[ -L "$dest" ]]; then
+    # A symlinked .gitattributes could redirect the append outside the project.
+    if [[ $FORCE -eq 0 ]]; then
+      echo "  skip    .gitattributes (a symlink; use --force to replace it)"
+      return
+    fi
+    run rm -f "$dest"
+  fi
+  if [[ -f "$dest" ]] && grep -qF "$GA_START" "$dest" 2>/dev/null; then
+    echo "  ok      .gitattributes (forge LF rules already present)"
+    return
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    if [[ -f "$dest" ]]; then echo "  [dry-run] append the forge LF rules to .gitattributes"
+    else echo "  [dry-run] create .gitattributes with the forge LF rules"; fi
+    return
+  fi
+  if [[ -f "$dest" ]]; then
+    # Keep every existing line; append the managed block after a blank separator.
+    { printf '\n'; cat "$src"; } >> "$dest"
+    echo "  update  .gitattributes (appended the forge LF rules)"
+  else
+    mkdir -p "$(dirname "$dest")"
+    cat "$src" > "$dest"
+    echo "  write   .gitattributes"
+  fi
+}
+
 # Preflight: check every destination before writing anything, so a refusal
 # (for example a symlinked directory) never leaves a half-installed project.
 rules=(AGENTS.md CLAUDE.md .mcp.json .vscode/mcp.json
   .githooks/pre-push scripts/check.sh scripts/check_secrets.sh scripts/trust-scanner.sh
   .github/workflows/forge-gates.yml .github/pull_request_template.md)
 for rel in "${rules[@]}"; do file_slot "$TARGET/$rel"; done
+file_slot "$TARGET/.gitattributes" # merged, not copied (see merge_gitattributes)
 for skill_dir in "$FORGE_DIR"/skills/*/; do
   [[ -f "$skill_dir/SKILL.md" ]] || continue
   name="$(basename "$skill_dir")"
@@ -158,6 +198,8 @@ echo "Rules, MCP configs and gates:"
 for rel in "${rules[@]}"; do
   copy_file "$FORGE_DIR/template/$rel" "$TARGET/$rel"
 done
+# Line-ending policy for the project: keep the gate's shell scripts and hooks LF.
+merge_gitattributes
 
 # Install the gate as a git-private hook that survives branch switches. The
 # worktree copy (.githooks/pre-push) is the reviewed source for people to read;

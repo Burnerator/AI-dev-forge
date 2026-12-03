@@ -37,6 +37,10 @@ export GIT_NO_REPLACE_OBJECTS=1
 # while a push still sends the real history: ignore them.
 export GIT_GRAFT_FILE=/nonexistent/forge-ignores-grafts # a path that never exists; /dev/null would count as a graft file
 repo_root="$(git rev-parse --show-toplevel)"
+# Git Bash on Windows: realpath may use '\' separators, which would break the
+# string prefix test in verify_raw (a path inside the checkout would look outside).
+# Map '\' to '/' on Windows only, so a legal POSIX '\' in a name keeps its meaning.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) _win=1 ;; *) _win=0 ;; esac
 
 # git >= 2.40 is required (--attr-source for filter-free checkouts).
 git_version="$(git version | sed -n 's/^git version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')"
@@ -128,6 +132,9 @@ verify_raw() {
     real="$(realpath "$wt/$f" 2>/dev/null; printf x)"; real="${real%x}"; real="${real%$'\n'}"
     wtreal="$(realpath "$wt" 2>/dev/null; printf x)"; wtreal="${wtreal%x}"; wtreal="${wtreal%$'\n'}"
     [[ -n "$real" && -n "$wtreal" ]] || return 1
+    # Normalize both the same way on Windows so the prefix test compares like with
+    # like (realpath may emit '\'); a real CR/LF is still caught just below.
+    if [[ $_win -eq 1 ]]; then real="${real//\\//}"; wtreal="${wtreal//\\//}"; fi
     case "$real" in *$'\n'*|*$'\r'*) return 1 ;; esac
     case "$wtreal" in *$'\n'*|*$'\r'*) return 1 ;; esac
     rel="${real#"$wtreal"/}"
