@@ -86,11 +86,15 @@ checkout() {
   # Raw bytes only: hooks off (no post-checkout running pushed code before the
   # gates); attributes read from the empty tree with no attributes file and every
   # configured filter driver disabled, so neither a committed .gitattributes nor
-  # .git/info/attributes can run a smudge/process filter or an eol conversion;
-  # and sparse-checkout forced off, so the checkout is the whole tree (a sparse
-  # clone can otherwise omit the pinned .gitleaks.toml and silently drop its
-  # rules). Needs git >= 2.40 (--attr-source).
+  # .git/info/attributes can run a smudge/process filter or an attribute-based eol
+  # conversion; core.autocrlf and core.eol are forced off too, since those apply
+  # by config regardless of attributes and would otherwise rewrite CRLF into the
+  # checked-out bytes (the scanner would then read a different file than the one
+  # committed); and sparse-checkout forced off, so the checkout is the whole tree
+  # (a sparse clone can otherwise omit the pinned .gitleaks.toml and silently drop
+  # its rules). Needs git >= 2.40 (--attr-source).
   if ! git -C "$repo_root" -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
+    -c core.autocrlf=false -c core.eol=lf \
     -c core.sparseCheckout=false -c core.sparseCheckoutCone=false \
     ${filter_off[@]+"${filter_off[@]}"} --attr-source="$empty_tree" \
     worktree add --quiet --detach "$wt" "$1" >&2; then
