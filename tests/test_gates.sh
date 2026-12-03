@@ -15,6 +15,11 @@ fails=0
 
 pass() { echo "  ok   $1"; }
 fail() { echo "  FAIL $1${2:+: $2}" >&2; fails=$((fails + 1)); }
+# Git Bash on Windows: a couple of negative tests cannot be reproduced there (a
+# minimal PATH cannot hide python or git-lfs, which Git for Windows bundles and
+# resolves outside PATH), so they are skipped. The behaviour they check (fail
+# closed when a dependency is missing) is covered on Linux and macOS.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS=0 ;; esac
 
 # check <description> <command...>: the command must succeed.
 check() {
@@ -428,9 +433,13 @@ done
 printf 'not = [valid toml\n' > "$p/.gitleaks.toml"
 rejects "refuses an invalid .gitleaks.toml" "not valid TOML" secrets "$p"
 printf '[extend]\nuseDefault = true\n' > "$p/.gitleaks.toml"
-nopy="$tmp/nopy"; mkdir -p "$nopy"
-for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nopy/$t"; done
-rejects "fails closed without a TOML parser" "needs Python 3.11" env PATH="$nopy" bash "$p/scripts/check_secrets.sh"
+if [[ $IS_WINDOWS -eq 1 ]]; then
+  echo "  skip fails closed without a TOML parser (Windows: a minimal PATH cannot hide python)"
+else
+  nopy="$tmp/nopy"; mkdir -p "$nopy"
+  for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nopy/$t"; done
+  rejects "fails closed without a TOML parser" "needs Python 3.11" env PATH="$nopy" bash "$p/scripts/check_secrets.sh"
+fi
 
 p="$tmp/policy-link"; new_project "$p"
 echo 'title = "x"' > "$p/policy.toml"; ln -s policy.toml "$p/.gitleaks.toml"
@@ -598,10 +607,14 @@ lfsmerge_home="$tmp/lfsmerge-home"; mkdir -p "$lfsmerge_home"; rm -f "$lfsmark"
 check "push with a merge-only LFS pointer (no tip attribute)" \
   env HOME="$lfsmerge_home" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
 check "git lfs pre-push ran for the merge-only pointer" grep -q "^pre-push origin" "$lfsmark"
-p="$tmp/push-lfs-missing"; new_project "$p"
-echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
-nolfs="$tmp/nolfs"; mkdir -p "$nolfs"; for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nolfs/$t"; done
-rejects "refuses an LFS push when git-lfs is missing" "git-lfs is not installed" env PATH="$nolfs" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+if [[ $IS_WINDOWS -eq 1 ]]; then
+  echo "  skip refuses an LFS push when git-lfs is missing (Windows: git-lfs is bundled with Git for Windows)"
+else
+  p="$tmp/push-lfs-missing"; new_project "$p"
+  echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
+  nolfs="$tmp/nolfs"; mkdir -p "$nolfs"; for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nolfs/$t"; done
+  rejects "refuses an LFS push when git-lfs is missing" "git-lfs is not installed" env PATH="$nolfs" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+fi
 
 if git init -q --object-format=sha256 "$tmp/sha256-probe" 2>/dev/null; then
   p="$tmp/push-sha256"; mkdir -p "$p"; git -C "$p" init -q --object-format=sha256 -b main
