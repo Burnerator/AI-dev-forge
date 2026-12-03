@@ -120,6 +120,19 @@ mode_before="$(gmode "$p/.gitattributes")"
 "$install" "$p" >/dev/null
 check "the repair rewrote the stale block (fixture)" test -z "$(grep -E '^\*\.sh' "$p/.gitattributes")"
 check "the repaired .gitattributes keeps its original permissions" test "$(gmode "$p/.gitattributes")" = "$mode_before"
+# Repairing a stale block must replace it IN PLACE: a project rule AFTER the block
+# must keep its position (and thus its precedence). Moving the block to the end
+# would silently flip which rule wins for a shared pattern.
+p="$tmp/ga-inplace"; mkdir "$p"; git -C "$p" init -q
+printf '%s\n' \
+  '# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>' \
+  '*.sh text eol=lf' \
+  '# <<< AI-dev-forge <<<' \
+  '/scripts/check_secrets.sh text eol=crlf' > "$p/.gitattributes" # a project override AFTER the block
+"$install" "$p" >/dev/null 2>&1
+check "the stale block was repaired (fixture)" test -z "$(grep -E '^\*\.sh text' "$p/.gitattributes")"
+check "the project rule after the block keeps its position" test -n "$(awk '/<<< AI-dev-forge/{s=1;next} s&&/check_secrets.sh text eol=crlf/{print 1}' "$p/.gitattributes")"
+check "the following project rule keeps precedence (effective eol=crlf)" test "$(git -C "$p" check-attr eol -- scripts/check_secrets.sh | sed 's/.*eol: //')" = crlf
 
 echo ".gitattributes rules are scoped to the forge's files, conflicts reported"
 p="$tmp/ga-scope"; mkdir "$p"; git -C "$p" init -q

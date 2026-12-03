@@ -85,4 +85,4 @@ jobs:
           persist-credentials: false # check.sh is PR-controlled code
       # TODO: set up your toolchain here (actions/setup-python, actions/setup-node, ...).
       - name: Quality gate
-        run: ./scripts/check.sh
+        run: bash ./scripts/check.sh

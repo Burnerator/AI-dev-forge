@@ -115,17 +115,17 @@ GA_FILES=(scripts/check.sh scripts/check_secrets.sh scripts/trust-scanner.sh .gi
 # literal marker comparison would miss an existing block and append a second one,
 # leaving a stale rule (e.g. an old broad `*.sh`) in force.
 
-# ga_strip_block <file>: print <file> with a COMPLETE managed block removed (from
-# the GA_START line through the next GA_END line, inclusive). Markers are matched
-# CR-tolerantly; user lines are printed verbatim. A block with no closing GA_END
-# is NOT stripped (the caller never calls this for one), so user rules below a
-# dangling marker are never lost.
-ga_strip_block() {
-  awk -v s="$GA_START" -v e="$GA_END" '
+# ga_replace_block <file> <src>: print <file> with its single COMPLETE managed
+# block replaced IN PLACE by the contents of <src> (markers matched CR-tolerantly).
+# User lines both above AND below the block are printed verbatim and keep their
+# position, so a project rule after the block does not lose precedence to the
+# forge's rules. Only called for a file with exactly one well-formed block.
+ga_replace_block() {
+  awk -v s="$GA_START" -v e="$GA_END" -v srcfile="$2" '
     function norm(x) { sub(/\r$/, "", x); return x }
-    norm($0) == s { inblock = 1; next }
-    inblock && norm($0) == e { inblock = 0; next }
-    inblock { next }
+    BEGIN { n = 0; while ((getline l < srcfile) > 0) src[++n] = l }
+    !inblock && norm($0) == s { inblock = 1; for (i = 1; i <= n; i++) print src[i]; next }
+    inblock { if (norm($0) == e) inblock = 0; next }
     { print }
   ' "$1"
 }
@@ -212,23 +212,28 @@ merge_gitattributes() {
     # to the owner in a shared checkout after the rename.
     dest_mode="$(file_mode "$dest")"
     tmp="$(mktemp "$TARGET/.gitattributes.XXXXXX")" || exit 1
-    # Strip a complete managed block (a no-op when state=absent) and drop only the
-    # trailing blank lines it leaves, keeping the user's own lines and their
-    # internal spacing, then re-append one separator and the canonical block.
-    ga_strip_block "$dest" | awk '
-      { lines[NR] = $0 }
-      END {
-        last = NR
-        while (last > 0 && lines[last] ~ /^[[:space:]]*$/) last--
-        for (i = 1; i <= last; i++) print lines[i]
-      }' >"$tmp"
-    # Separator only when kept lines remain above the block (never read and write
-    # $tmp in one pipeline).
-    if [[ -s "$tmp" ]]; then printf '\n' >>"$tmp"; fi
-    cat "$src" >>"$tmp"
+    if [[ "$state" == stale ]]; then
+      # Replace the block in place: the user's rules above AND below it keep their
+      # position, so a project rule after the block does not lose precedence.
+      ga_replace_block "$dest" "$src" >"$tmp"
+    else
+      # state=absent: no managed block exists. Keep every existing line, drop only
+      # the trailing blank lines, then append one separator and the canonical block.
+      awk '
+        { lines[NR] = $0 }
+        END {
+          last = NR
+          while (last > 0 && lines[last] ~ /^[[:space:]]*$/) last--
+          for (i = 1; i <= last; i++) print lines[i]
+        }' "$dest" >"$tmp"
+      # Separator only when lines remain above the block (never read and write $tmp
+      # in one pipeline).
+      if [[ -s "$tmp" ]]; then printf '\n' >>"$tmp"; fi
+      cat "$src" >>"$tmp"
+    fi
     [[ -n "$dest_mode" ]] && chmod "$dest_mode" "$tmp"
     mv -f "$tmp" "$dest"
-    if [[ "$state" == stale ]]; then echo "  update  .gitattributes (repaired the forge LF managed block)"
+    if [[ "$state" == stale ]]; then echo "  update  .gitattributes (repaired the forge LF managed block in place)"
     else echo "  update  .gitattributes (appended the forge LF rules)"; fi
   else
     mkdir -p "$(dirname "$dest")"

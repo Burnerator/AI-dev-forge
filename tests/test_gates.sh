@@ -1006,16 +1006,18 @@ git -C "$p" config core.fileMode true
 rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
 git -C "$p" config core.fileMode false
 check "accepts a 100644 scanner when core.fileMode is false" trust "$p" --yes HEAD
-# Accepting the 100644 pin is not enough: the hook must still RUN that scanner. On
-# a POSIX filesystem git materializes a 100644 blob without +x, so a direct
-# ./scripts/check_secrets.sh would fail — the hook invokes it via bash instead.
-# Prove it: a clean push must pass and a synthetic-secret push must be rejected,
-# both with the 100644 scanner pinned.
+# Accepting the 100644 pin is not enough: the hook must still RUN both the scanner
+# AND the quality gate check.sh. On a POSIX filesystem git materializes a 100644
+# blob without +x, so a direct ./scripts/... would fail — the hook invokes each via
+# bash instead. Prove it with BOTH scripts recorded 100644: a clean push must pass
+# and a synthetic-secret push must be rejected.
 trust "$p" --yes HEAD >/dev/null
+git -C "$p" update-index --chmod=-x scripts/check.sh # the quality gate, also 100644
 git -C "$p" checkout -q -b feature
 printf '\n# a clean change\n' >> "$p/AGENTS.md"
-git -C "$p" add -A; git -C "$p" commit -qm "a clean change with a 100644 scanner"
-check "a clean push runs the 100644 scanner (invoked via bash, not +x)" git -C "$p" push -q origin feature
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change with 100644 scanner and check.sh"
+check "fixture: check.sh is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check.sh | awk '{print $1}')" = 100644
+check "a clean push runs the 100644 scanner AND check.sh via bash (not +x)" git -C "$p" push -q origin feature
 git -C "$p" checkout -q -b feature-leak
 printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
 git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret with a 100644 scanner"
@@ -1035,6 +1037,25 @@ git -C "$p" checkout -q -b feature
 printf '\n# a clean change\n' >> "$p/AGENTS.md"
 git -C "$p" add -A; git -C "$p" commit -qm "a clean change under core.autocrlf=true"
 check "push with core.autocrlf=true keeps the scanner's committed bytes" git -C "$p" push -q origin feature
+
+# Independent of autocrlf: core.eol=crlf (with core.autocrlf=false) would make the
+# checkout convert a `text` file's LF to CRLF. The gate's checkout ignores
+# .gitattributes (empty attr source), so only its -c core.eol=lf override keeps the
+# scanner LF here — exercising that override on its own (drop it and verify_raw
+# would see CRLF bytes). Also prove the hook actually runs with a synthetic secret.
+p="$tmp/eol-crlf-gate"; new_project "$p"
+git -C "$p" config core.autocrlf false
+git -C "$p" config core.eol crlf
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change under core.eol=crlf"
+check "push with core.eol=crlf keeps the scanner LF (gate forces core.eol=lf)" git -C "$p" push -q origin feature
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret under core.eol=crlf"
+rejects "the gate runs under core.eol=crlf and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (core.eol=crlf)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
 
 # A project installed by the forge carries LF rules in .gitattributes, so a clone
 # with core.autocrlf=true (a Windows developer's default) keeps the gate's shell

@@ -154,4 +154,4 @@ jobs:
       - name: Quality gate
         env:
           FORGE_REQUIRE_LFS: "1" # fail the job if git-lfs is missing, so the real LFS round trip always runs
-        run: ./scripts/check.sh
+        run: bash ./scripts/check.sh

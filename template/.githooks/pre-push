@@ -367,7 +367,11 @@ for i in "${!shas[@]}"; do
   wt="${sha_wts[$i]}"
   echo "pre-push: quality gate on ${sha:0:12} (clean checkout)..."
   materialize_lfs "$wt" # real LFS payloads for the project's tests (filter-free checkout left pointers)
-  if ! (cd "$wt" && ./scripts/check.sh); then
+  # Run via bash (the forge ships check.sh as a bash script), not ./scripts/check.sh:
+  # a project that records its scripts 100644 (Windows / core.fileMode=false) passes
+  # the secrets gate but a direct ./ invocation would fail on a POSIX checkout with
+  # Permission denied, same as the scanner above.
+  if ! (cd "$wt" && bash ./scripts/check.sh); then
     echo "pre-push: checks failed for ${sha:0:12}, push aborted." >&2
     exit 1
   fi
