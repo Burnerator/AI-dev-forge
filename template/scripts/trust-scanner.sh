@@ -12,6 +12,12 @@ export GIT_NO_REPLACE_OBJECTS=1
 # Legacy grafts (.git/info/grafts) could rewrite the ancestry the scans walk
 # while a push still sends the real history: ignore them.
 export GIT_GRAFT_FILE=/nonexistent/forge-ignores-grafts # a path that never exists; /dev/null would count as a graft file
+# Git Bash on Windows stores a versioned symlink's target with the platform's
+# path semantics: '\' separators and, for an absolute link, a 'C:' drive letter.
+# A git tree always uses '/', so we normalize the target to '/' before walking it
+# and reject a drive-letter/UNC absolute the same as a leading '/'. Both are gated
+# to Windows so a (legal) POSIX file name containing '\' or ':' keeps its meaning.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) _win=1 ;; *) _win=0 ;; esac
 
 yes=0
 if [[ "${1:-}" == "--yes" ]]; then yes=1; shift; fi
@@ -81,7 +87,16 @@ resolve() {
       case "$target" in
         *$'\n'*|*$'\r'*) echo "ERROR: $start links through a target containing a newline or CR; refusing to pin." >&2; return 1 ;;
       esac
+      # Windows: '\' is always a separator (never a file-name byte), so a legit
+      # in-repo target like '..\real\x' walks correctly once mapped to '/'.
+      [[ $_win -eq 1 ]] && target="${target//\\//}"
       if [[ "$target" == /* ]]; then
+        echo "ERROR: $start links outside the repository ($target)." >&2
+        return 1
+      fi
+      # A Windows absolute target (drive letter 'C:/...' or UNC '//host/...') also
+      # leaves the repository; the '//' form is already caught by the '/*' above.
+      if [[ $_win -eq 1 && "$target" == [A-Za-z]:* ]]; then
         echo "ERROR: $start links outside the repository ($target)." >&2
         return 1
       fi
@@ -163,8 +178,19 @@ fi
 scanner_resolved="$(resolve "$new" scripts/check_secrets.sh)" || {
   echo "Not changed: cannot review scripts/check_secrets.sh at ${new:0:12}." >&2; exit 1; }
 scanner_final="${scanner_resolved##*$'\n'}"
-if [[ "$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')" != "100755" ]]; then
-  echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable." >&2
+scanner_mode="$(git ls-tree "$new" -- "$scanner_final" | awk '{print $1}')"
+# Must be a tracked regular file (blob), never a symlink, gitlink or tree. Where
+# git records the executable bit (core.fileMode=true, the Unix default) the
+# scanner must be committed executable (100755); a 100644 there is a red flag.
+# On Windows git cannot record the bit (core.fileMode=false), so the scanner is
+# committed 100644 and we accept it (it runs under bash either way).
+if [[ "$(git config --bool core.fileMode 2>/dev/null || true)" == "false" ]]; then
+  scanner_ok=" 100644 100755 "
+else
+  scanner_ok=" 100755 "
+fi
+if [[ "$scanner_ok" != *" ${scanner_mode:-none} "* ]]; then
+  echo "Not changed: scripts/check_secrets.sh at ${new:0:12} does not resolve to a tracked executable (mode ${scanner_mode:-none})." >&2
   exit 1
 fi
 # Unique, order kept. Compare whole array elements, never a search in their

@@ -15,6 +15,11 @@ fails=0
 
 pass() { echo "  ok   $1"; }
 fail() { echo "  FAIL $1${2:+: $2}" >&2; fails=$((fails + 1)); }
+# Git Bash on Windows: a couple of negative tests cannot be reproduced there (a
+# minimal PATH cannot hide python or git-lfs, which Git for Windows bundles and
+# resolves outside PATH), so they are skipped. The behaviour they check (fail
+# closed when a dependency is missing) is covered on Linux and macOS.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS=0 ;; esac
 
 # check <description> <command...>: the command must succeed.
 check() {
@@ -59,6 +64,10 @@ new_project() {
   git -C "$p" config user.name test
   git -C "$p" config user.email "1+test@users.noreply.github.com"
   git -C "$p" config commit.gpgsign false
+  # Materialize versioned symlinks as real links (git init may default this to
+  # false on Windows); several cases commit a symlinked scanner and the gate must
+  # resolve it. A no-op where symlinks already work (Linux/macOS).
+  git -C "$p" config core.symlinks true
   "$forge/scripts/install.sh" "$p" >/dev/null
   printf '#!/usr/bin/env bash\necho "checks ok"\n' > "$p/scripts/check.sh"
   # Enable the gate via the git-private hooks dir the installer wrote (Option B:
@@ -344,6 +353,24 @@ check "CI's ref-name scan does not echo the token" test -z "$(grep -F "$ci_tok" 
 # gets green checks (the local hook still catches it, but CI is the backstop).
 check "the forge's own CI scans the pushed ref name" \
   grep -q 'check_secrets.sh --refs-file' "$forge/.github/workflows/ci.yml"
+# The shipped workflow must run the scanner honoring its shebang when executable
+# and fall back to bash only for a non-executable (100644) script, so a project
+# that commits its scripts 100644 on Windows does not fail a POSIX CI runner with
+# Permission denied (same conditional the hook uses via run_script).
+check "the shipped workflow guards the HEAD scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --only HEAD' "$wf"
+check "the shipped workflow guards the ref-name scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --refs-file' "$wf"
+check "the shipped workflow guards the tag scan with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check_secrets\.sh \].*else bash \./scripts/check_secrets\.sh --tag' "$wf"
+check "the shipped workflow guards check.sh with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check\.sh \].*else bash \./scripts/check\.sh' "$wf"
+p="$tmp/ci-mode644"; new_project "$p"
+git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
+git -C "$p" commit -qm "scanner recorded 100644"
+git -C "$p" config core.fileMode false
+check "fixture: the scanner is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check_secrets.sh | awk '{print $1}')" = 100644
+m="$tmp/ci-mode644.co"; git clone -q "$p" "$m" >/dev/null 2>&1
+check "a 100644 scanner is materialized without +x in a fresh checkout" test ! -x "$m/scripts/check_secrets.sh"
+# Run the workflow's own HEAD-scan command (the -x guard falls back to bash here).
+check "the workflow's HEAD scan runs a 100644 scanner via its bash fallback" \
+  bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
@@ -428,9 +455,13 @@ done
 printf 'not = [valid toml\n' > "$p/.gitleaks.toml"
 rejects "refuses an invalid .gitleaks.toml" "not valid TOML" secrets "$p"
 printf '[extend]\nuseDefault = true\n' > "$p/.gitleaks.toml"
-nopy="$tmp/nopy"; mkdir -p "$nopy"
-for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nopy/$t"; done
-rejects "fails closed without a TOML parser" "needs Python 3.11" env PATH="$nopy" bash "$p/scripts/check_secrets.sh"
+if [[ $IS_WINDOWS -eq 1 ]]; then
+  echo "  skip fails closed without a TOML parser (Windows: a minimal PATH cannot hide python)"
+else
+  nopy="$tmp/nopy"; mkdir -p "$nopy"
+  for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nopy/$t"; done
+  rejects "fails closed without a TOML parser" "needs Python 3.11" env PATH="$nopy" bash "$p/scripts/check_secrets.sh"
+fi
 
 p="$tmp/policy-link"; new_project "$p"
 echo 'title = "x"' > "$p/policy.toml"; ln -s policy.toml "$p/.gitleaks.toml"
@@ -579,9 +610,33 @@ check "nothing reached the remote" no_remote_ref "$p.remote.git" refs/heads/main
 
 lfsbin="$tmp/lfsbin"; mkdir -p "$lfsbin"; lfsmark="$tmp/lfs.ran"
 printf '#!/usr/bin/env bash\necho "$*" > "%s"; cat >> "%s"\n' "$lfsmark" "$lfsmark" > "$lfsbin/git-lfs"; chmod +x "$lfsbin/git-lfs"
+# An empty, controlled GIT_EXEC_PATH: git looks for the `git-lfs` helper in its
+# exec-path FIRST, then PATH. On Git for Windows the bundled git-lfs lives in the
+# exec-path, so it would win over a mock placed on PATH and the hook would run the
+# real binary (which, for the merge-only pointer, tries to upload a dummy object).
+# Pointing GIT_EXEC_PATH at an empty dir keeps git-lfs out of the exec-path, so the
+# mock on PATH is resolved on every platform. Git's builtins (rev-parse, worktree,
+# log, cat-file, ...) are compiled into git and still work with an empty exec-path;
+# git-lfs is the only separate helper these mock tests exercise.
+lfs_exec="$tmp/empty-exec"; mkdir -p "$lfs_exec"
+# run_prepush <project> <branch> [home]: run the installed pre-push hook directly,
+# exactly as git would (cwd at the worktree root, the push line on stdin, remote
+# name and URL as args), but under the controlled GIT_EXEC_PATH + mock PATH above.
+# Bootstrap mode (no pinned scanner): these fixtures pin nothing. Returns the
+# hook's exit status. Preferred over `git push` for the git-lfs MOCK tests so the
+# mock always wins; the real-object test below keeps a real `git push`.
+run_prepush() {
+  local proj="$1" branch="$2" home="${3:-$HOME}" hook sha line
+  hook="$(git -C "$proj" rev-parse --path-format=absolute --git-common-dir)/forge-hooks/pre-push"
+  sha="$(git -C "$proj" rev-parse "$branch")"
+  line="refs/heads/$branch $sha refs/heads/$branch 0000000000000000000000000000000000000000"
+  ( cd "$proj" && FORGE_BOOTSTRAP=1 HOME="$home" GIT_EXEC_PATH="$lfs_exec" PATH="$lfsbin:$PATH" \
+      bash "$hook" origin "$proj.remote.git" <<<"$line" )
+}
 p="$tmp/push-lfs"; new_project "$p"
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
-check "push in an LFS repository" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+rm -f "$lfsmark"
+check "the gate runs git lfs pre-push in an LFS repository (mock)" run_prepush "$p" main
 check "git lfs pre-push ran with the remote and the refs" grep -q "^pre-push origin" "$lfsmark"
 check "git lfs pre-push received the pushed refs" grep -q "refs/heads/main $(git -C "$p" rev-parse main)" "$lfsmark"
 # A pointer introduced only while RESOLVING A MERGE, with no LFS attribute at the
@@ -595,13 +650,17 @@ git -C "$p" merge -q --no-ff --no-commit feat || true
 printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 13\n' 0 > "$p/big.bin"
 git -C "$p" add big.bin; git -C "$p" commit -qm "merge feat; pointer added only in the merge"
 lfsmerge_home="$tmp/lfsmerge-home"; mkdir -p "$lfsmerge_home"; rm -f "$lfsmark"
-check "push with a merge-only LFS pointer (no tip attribute)" \
-  env HOME="$lfsmerge_home" PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin main
+check "the gate runs git lfs pre-push for a merge-only pointer (no tip attribute)" \
+  run_prepush "$p" main "$lfsmerge_home"
 check "git lfs pre-push ran for the merge-only pointer" grep -q "^pre-push origin" "$lfsmark"
-p="$tmp/push-lfs-missing"; new_project "$p"
-echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
-nolfs="$tmp/nolfs"; mkdir -p "$nolfs"; for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nolfs/$t"; done
-rejects "refuses an LFS push when git-lfs is missing" "git-lfs is not installed" env PATH="$nolfs" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+if [[ $IS_WINDOWS -eq 1 ]]; then
+  echo "  skip refuses an LFS push when git-lfs is missing (Windows: git-lfs is bundled with Git for Windows)"
+else
+  p="$tmp/push-lfs-missing"; new_project "$p"
+  echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
+  nolfs="$tmp/nolfs"; mkdir -p "$nolfs"; for t in git bash env sh mktemp rm cat sed awk grep od tr head sort cut wc dirname basename find gitleaks printf; do w="$(command -v "$t" || true)"; [[ -n "$w" && "$w" == /* ]] && ln -sf "$w" "$nolfs/$t"; done
+  rejects "refuses an LFS push when git-lfs is missing" "git-lfs is not installed" env PATH="$nolfs" FORGE_BOOTSTRAP=1 git -C "$p" push origin main
+fi
 
 if git init -q --object-format=sha256 "$tmp/sha256-probe" 2>/dev/null; then
   p="$tmp/push-sha256"; mkdir -p "$p"; git -C "$p" init -q --object-format=sha256 -b main
@@ -656,7 +715,7 @@ git -C "$p" switch -qc lfs-branch
 echo '*.bin filter=lfs diff=lfs merge=lfs -text' > "$p/.gitattributes"; git -C "$p" add .gitattributes; git -C "$p" commit -qm "use lfs"
 git -C "$p" switch -q main # the checkout does not use LFS
 rm -f "$lfsmark"
-check "push an LFS branch from a non-LFS checkout" env PATH="$lfsbin:$PATH" FORGE_BOOTSTRAP=1 git -C "$p" push -q origin lfs-branch
+check "the gate runs git lfs pre-push for an LFS branch from a non-LFS checkout (mock)" run_prepush "$p" lfs-branch
 check "git lfs pre-push ran for the pushed LFS branch" grep -q "refs/heads/lfs-branch" "$lfsmark"
 
 if command -v git-lfs >/dev/null 2>&1; then
@@ -939,9 +998,143 @@ git -C "$p" add -A; git -C "$p" commit -qm "escape through a linked directory"
 rejects "refuses an escape through a linked directory" "outside the repository|not tracked" trust "$p" --yes HEAD
 check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
-p="$tmp/trust-noexec"; new_project "$p"
-chmod -x "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "not executable"
-rejects "refuses a scanner that is not a tracked executable" "tracked executable" trust "$p" --yes HEAD
+# The scanner's tracked mode must be recorded as 100644 deterministically (not by
+# chmod, whose effect depends on the OS recording the +x bit), so the check is
+# exercised on every platform: with core.fileMode=true a 100644 scanner is a red
+# flag and refused; with core.fileMode=false (Windows, where git cannot record
+# +x) the same 100644 scanner is accepted.
+p="$tmp/trust-mode"; new_project "$p"
+git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
+git -C "$p" commit -qm "scanner recorded as 100644"
+git -C "$p" config core.fileMode true
+rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
+git -C "$p" config core.fileMode false
+check "accepts a 100644 scanner when core.fileMode is false" trust "$p" --yes HEAD
+# Accepting the 100644 pin is not enough: the hook must still RUN both the scanner
+# AND the quality gate check.sh. On a POSIX filesystem git materializes a 100644
+# blob without +x, so a direct ./scripts/... would fail — the hook invokes each via
+# bash instead. Prove it with BOTH scripts recorded 100644: a clean push must pass
+# and a synthetic-secret push must be rejected.
+trust "$p" --yes HEAD >/dev/null
+git -C "$p" update-index --chmod=-x scripts/check.sh # the quality gate, also 100644
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change with 100644 scanner and check.sh"
+check "fixture: check.sh is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check.sh | awk '{print $1}')" = 100644
+check "a clean push runs the 100644 scanner AND check.sh via bash (not +x)" git -C "$p" push -q origin feature
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret with a 100644 scanner"
+rejects "the 100644 scanner still rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (100644 scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+
+# The quality gate must honor an EXECUTABLE check.sh's shebang (interpreter and
+# its flags). A '#!/bin/bash -e' script whose command fails mid-way must fail the
+# push; a blanket `bash check.sh` would drop the -e and let a trailing successful
+# command rescue it. The hook runs an executable script directly for this reason.
+p="$tmp/check-shebang-e"; new_project "$p"
+printf '#!/bin/bash -e\nfalse\necho reached-the-end\n' > "$p/scripts/check.sh"; chmod +x "$p/scripts/check.sh"
+git -C "$p" add -A; git -C "$p" commit -qm "check.sh relies on its shebang -e"
+chk_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1 || true)"
+check "an executable check.sh runs directly (shebang -e honored) and fails the push" grep -q "checks failed" <<<"$chk_out"
+check "shebang -e stopped check.sh before its last line (not run under plain bash)" test -z "$(grep -F reached-the-end <<<"$chk_out")"
+check "a failing shebang-e check.sh did not reach the remote" no_remote_ref "$p.remote.git" refs/heads/main
+# A NON-executable (100644) check.sh (Windows / core.fileMode=false) must still be
+# RUN — via bash — and its failure must block the push: a clean push alone would
+# pass even if check.sh were skipped, so a failing one proves it actually runs.
+p="$tmp/check-100644-fail"; new_project "$p"
+printf '#!/usr/bin/env bash\nexit 7\n' > "$p/scripts/check.sh"
+git -C "$p" add -A; git -C "$p" update-index --chmod=-x scripts/check.sh; git -C "$p" config core.fileMode false
+git -C "$p" commit -qm "a 100644 check.sh that fails"
+check "fixture: check.sh is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check.sh | awk '{print $1}')" = 100644
+chk_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1 || true)"
+check "a non-executable 100644 check.sh is still run (via bash) and fails the push" grep -q "checks failed" <<<"$chk_out"
+check "the failing 100644 check.sh blocked the push (no remote ref)" no_remote_ref "$p.remote.git" refs/heads/main
+
+echo "line endings and versioned symlinks (cross-platform)"
+# The gate's temporary checkout forces core.autocrlf=false and core.eol=lf, so a
+# project set to core.autocrlf=true cannot make the scanner be read as
+# CRLF-converted bytes. That checkout ignores .gitattributes (empty attr source),
+# so these -c overrides are the only thing between autocrlf and the scanner: drop
+# either and verify_raw sees bytes that differ from the commit and rejects this push.
+p="$tmp/autocrlf-gate"; new_project "$p"
+git -C "$p" config core.autocrlf true
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change under core.autocrlf=true"
+check "push with core.autocrlf=true keeps the scanner's committed bytes" git -C "$p" push -q origin feature
+
+# Independent of autocrlf: core.eol=crlf (with core.autocrlf=false) would make the
+# checkout convert a `text` file's LF to CRLF. The gate's checkout ignores
+# .gitattributes (empty attr source), so only its -c core.eol=lf override keeps the
+# scanner LF here — exercising that override on its own (drop it and verify_raw
+# would see CRLF bytes). Also prove the hook actually runs with a synthetic secret.
+p="$tmp/eol-crlf-gate"; new_project "$p"
+git -C "$p" config core.autocrlf false
+git -C "$p" config core.eol crlf
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change under core.eol=crlf"
+check "push with core.eol=crlf keeps the scanner LF (gate forces core.eol=lf)" git -C "$p" push -q origin feature
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret under core.eol=crlf"
+rejects "the gate runs under core.eol=crlf and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (core.eol=crlf)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+
+# A project installed by the forge carries LF rules in .gitattributes, so a clone
+# with core.autocrlf=true (a Windows developer's default) keeps the gate's shell
+# scripts LF — bash would choke on a CRLF shebang — and a gated push still works.
+p="$tmp/crlf-src"; new_project "$p"
+bootstrap_push "$p" main
+clone="$tmp/crlf-clone"
+git clone -q -c core.autocrlf=true "$p.remote.git" "$clone"
+git -C "$clone" config user.name test
+git -C "$clone" config user.email "1+test@users.noreply.github.com"
+git -C "$clone" config commit.gpgsign false
+check "the installed .gitattributes is cloned" test -f "$clone/.gitattributes"
+check "cloned scanner stays LF despite autocrlf=true" test -z "$(tr -dc '\r' < "$clone/scripts/check_secrets.sh")"
+"$forge/scripts/install.sh" "$clone" >/dev/null
+git -C "$clone" config core.hooksPath "$(git -C "$clone" rev-parse --path-format=absolute --git-common-dir)/forge-hooks"
+git -C "$clone" config forge.trustedCommit "$(git -C "$clone" rev-parse HEAD)"
+git -C "$clone" checkout -q -b feature
+printf '\n# a clean change\n' >> "$clone/AGENTS.md"
+git -C "$clone" add -A; git -C "$clone" commit -qm "a clean change in a crlf clone"
+check "gated push works from a core.autocrlf=true clone" git -C "$clone" push -q origin feature
+# The clean push above also passes if git SKIPS the hook. Prove the pinned scanner
+# actually ran in the crlf clone: a synthetic-secret push on a fresh branch must be
+# REJECTED by that scanner and must not reach the remote.
+git -C "$clone" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$clone/AGENTS.md"
+git -C "$clone" add -A; git -C "$clone" commit -qm "a synthetic secret in a crlf clone"
+rejects "the pinned scanner in the crlf clone rejects a synthetic secret" "$LEAK" git -C "$clone" push origin feature-leak
+check "the secret-bearing branch never reached the remote (crlf clone)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+
+# A versioned symlink as the scanner must survive the gate's temporary worktree
+# checkout (git materializes versioned symlinks only with core.symlinks true;
+# Windows needs it set) so the hook resolves and runs the real scanner through it.
+p="$tmp/symlink-scanner"; new_project "$p"
+mkdir -p "$p/real"
+git -C "$p" mv scripts/check_secrets.sh real/check_secrets.sh
+ln -s ../real/check_secrets.sh "$p/scripts/check_secrets.sh"
+git -C "$p" add -A; git -C "$p" commit -qm "scanner as a versioned symlink"
+check "the scanner is committed as a symlink" test "$(git -C "$p" ls-tree HEAD -- scripts/check_secrets.sh | awk '{print $1}')" = 120000
+bootstrap_push "$p" main
+git -C "$p" checkout -q -b feature
+printf '\n# a clean change\n' >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a clean change over the symlinked scanner"
+check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
+# A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
+# git could skip the hook. Push a synthetic secret on a fresh branch and require
+# that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
+# remote.
+git -C "$p" checkout -q -b feature-leak
+printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
+rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null

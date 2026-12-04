@@ -1,0 +1,17 @@
+# Line endings. The gate's shell scripts and git hooks MUST stay LF: on a Windows
+# checkout with core.autocrlf=true they would otherwise be rewritten to CRLF, and
+# bash fails on the \r (in the shebang and in the code), silently disabling the
+# gate. Normalize text in the repo, and force LF for everything executable.
+* text=auto
+*.sh                          text eol=lf
+/.githooks/pre-push           text eol=lf
+/template/.githooks/pre-push  text eol=lf
+/template/.gitattributes      text eol=lf
+
+# Binary assets: never convert.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary

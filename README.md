@@ -26,6 +26,10 @@ Anything that **must** hold is checked by deterministic tooling instead of the m
 
 `AGENTS.md` and `.agents/skills/` are the single source of truth. Client-specific files only point at them.
 
+## Platforms
+
+The gate is shell + git. **Linux** and **macOS** are the supported platforms and are green in CI (Linux on every push/PR, macOS on the default branch). **Windows (Git Bash) is experimental:** the scripts and a `windows-latest` CI leg run there, but known Git-for-Windows gaps remain — symlink and linked-worktree path handling, bundled LFS tooling precedence, and line-ending edge cases — tracked in [#10](https://github.com/Burnerator/AI-dev-forge/issues/10). The Windows CI leg is informational, not a merge gate; do not rely on the gate on Windows until those land.
+
 ## Quick start
 
 Apply the forge to one of your projects:
@@ -37,7 +41,7 @@ git clone https://github.com/Burnerator/AI-dev-forge.git
 
 The installer:
 
-1. copies `template/AGENTS.md`, `template/CLAUDE.md`, the MCP configs and the gates (`pre-push` hook, `scripts/check.sh`, `scripts/check_secrets.sh`, CI workflow, PR template) into the project, **without overwriting** files that already exist (use `--force` to overwrite, `--dry-run` to preview). The one exception is the git-private gate hook (`<git-common-dir>/forge-hooks`): it is forge-owned and reinstalled on every run — that is how you update it;
+1. copies `template/AGENTS.md`, `template/CLAUDE.md`, the MCP configs and the gates (`pre-push` hook, `scripts/check.sh`, `scripts/check_secrets.sh`, CI workflow, PR template) into the project, **without overwriting** files that already exist (use `--force` to overwrite, `--dry-run` to preview). Two things are not left untouched by that rule: (a) the git-private gate hook (`<git-common-dir>/forge-hooks`), which is forge-owned and reinstalled on every run — that is how you update it; and (b) `.gitattributes`, which the installer edits in place even without `--force` to add or repair a marked block pinning the forge's own gate files (`scripts/check.sh`, `scripts/check_secrets.sh`, `scripts/trust-scanner.sh`, `.githooks/pre-push`) to **LF** — your own rules and their order are preserved (a complete-but-stale block is replaced in place, so a rule after it keeps precedence; the block does not override your other patterns, only the forge's own files), and if the markers are damaged (unclosed, duplicated or a stray end marker) the installer changes nothing and warns you to fix them by hand. A nested `scripts/.gitattributes` can still override the LF policy; the installer checks the effective attributes and warns when one does;
 2. copies every skill from `skills/` into `.agents/skills/`;
 3. creates `.claude/skills` as a symlink to `.agents/skills` so Claude Code finds the same skills.
 

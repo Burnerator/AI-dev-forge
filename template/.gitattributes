@@ -1,0 +1,13 @@
+# >>> AI-dev-forge (managed block; keep these lines, edit around them) >>>
+# The gate is shell: its scripts and the git hooks MUST stay LF. On a Windows
+# checkout with core.autocrlf=true they would otherwise be rewritten to CRLF, and
+# bash fails on the \r (in the shebang and in the code), silently disabling the
+# gate. These rules force LF for the forge's OWN files only (not every *.sh in
+# the project), regardless of autocrlf. A nested .gitattributes (e.g.
+# scripts/.gitattributes) can still override them; the installer checks the
+# effective attributes and warns when one does.
+/scripts/check.sh          text eol=lf
+/scripts/check_secrets.sh  text eol=lf
+/scripts/trust-scanner.sh  text eol=lf
+/.githooks/pre-push        text eol=lf
+# <<< AI-dev-forge <<<
