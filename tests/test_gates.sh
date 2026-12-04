@@ -363,7 +363,10 @@ check "the shipped workflow guards the tag scan with -x and a bash fallback" gre
 check "the shipped workflow guards check.sh with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check\.sh \].*else bash \./scripts/check\.sh' "$wf"
 p="$tmp/ci-mode644"; new_project "$p"
 git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
-git -C "$p" commit -qm "scanner recorded 100644"
+# --allow-empty: on Windows the scanner is already tracked 100644 (git records no
+# +x), so the --chmod is a no-op and a plain commit would exit 1 ("nothing to
+# commit") and abort the suite under set -e. The fixture below holds either way.
+git -C "$p" commit -q --allow-empty -m "scanner recorded 100644"
 git -C "$p" config core.fileMode false
 check "fixture: the scanner is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check_secrets.sh | awk '{print $1}')" = 100644
 m="$tmp/ci-mode644.co"; git clone -q "$p" "$m" >/dev/null 2>&1
@@ -1005,7 +1008,9 @@ check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge
 # +x) the same 100644 scanner is accepted.
 p="$tmp/trust-mode"; new_project "$p"
 git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
-git -C "$p" commit -qm "scanner recorded as 100644"
+# --allow-empty: same Windows no-op as the ci-mode644 case above (git records no
+# +x, so the --chmod stages nothing and a plain commit would abort under set -e).
+git -C "$p" commit -q --allow-empty -m "scanner recorded as 100644"
 git -C "$p" config core.fileMode true
 rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
 git -C "$p" config core.fileMode false
