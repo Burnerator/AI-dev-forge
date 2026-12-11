@@ -392,18 +392,16 @@ if [[ $IS_WINDOWS -eq 0 ]]; then
 else
   echo "  skip a 100644 scanner is materialized without +x (Windows: Git Bash test -x does not reflect the git mode)"
 fi
-# The bash fallback itself must run a 100644 scanner on every OS: exercise it
-# directly (Git Bash's `test -x` can report a 100644 file as executable, so the
-# workflow's `-x` guard would take the direct branch on Windows and never reach
-# the fallback). Then replay the workflow's exact `-x` guard only off Windows,
-# where a 100644 file is genuinely non-executable so the guard selects the
-# fallback branch it is meant to prove.
+# Two complementary runs, both on every OS. First the bash fallback directly, so
+# the one interpreter the forge uses is proven to run a 100644 scanner even where
+# Git Bash's `test -x` reports the file executable and the workflow's `-x` guard
+# would take the direct branch. Then the workflow's exact `-x`-guarded command, so
+# whichever branch it selects per platform (the fallback on POSIX, the direct run
+# on Windows) is proven to succeed as the workflow would run it.
 check "the workflow's bash fallback runs a 100644 scanner (every OS)" \
   bash -c "cd '$m' && bash ./scripts/check_secrets.sh --only HEAD"
-if [[ $IS_WINDOWS -eq 0 ]]; then
-  check "the workflow's -x guard selects the bash fallback for a 100644 scanner" \
-    bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
-fi
+check "the workflow's -x-guarded HEAD scan runs a 100644 scanner (every OS)" \
+  bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
