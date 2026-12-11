@@ -88,6 +88,19 @@ bootstrap_push() {
   git -C "$1" config forge.trustedCommit "$(git -C "$1" rev-parse "$2")"
 }
 
+# stage_symlink <repo> <path> <target>: stage <path> as a versioned symlink
+# (mode 120000) whose blob holds exactly <target>, identically on every OS. A
+# runtime `ln -s` on Git-for-Windows can record a native/absolute target that the
+# resolver and the hook then read as leaving the repository (the gate fails
+# closed), so symlink cases built that way cannot run on Windows. Staging the blob
+# directly keeps the committed link a plain relative POSIX path, which the
+# resolver follows (mapping any '\' to '/') on every platform.
+stage_symlink() {
+  local blob
+  blob="$(printf '%s' "$3" | git -C "$1" hash-object -w --stdin)"
+  git -C "$1" update-index --add --cacheinfo "120000,$blob,$2"
+}
+
 # fake_lfs_payload <dir>: a local payload for the all-zero test pointer, so an
 # LFS push has an object to upload (git lfs pre-push tests).
 fake_lfs_payload() {
@@ -363,13 +376,31 @@ check "the shipped workflow guards the tag scan with -x and a bash fallback" gre
 check "the shipped workflow guards check.sh with -x and a bash fallback" grep -q 'if \[ -x \./scripts/check\.sh \].*else bash \./scripts/check\.sh' "$wf"
 p="$tmp/ci-mode644"; new_project "$p"
 git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
-git -C "$p" commit -qm "scanner recorded 100644"
+# --allow-empty: on Windows the scanner is already tracked 100644 (git records no
+# +x), so the --chmod is a no-op and a plain commit would exit 1 ("nothing to
+# commit") and abort the suite under set -e. The fixture below holds either way.
+git -C "$p" commit -q --allow-empty -m "scanner recorded 100644"
 git -C "$p" config core.fileMode false
 check "fixture: the scanner is tracked 100644" test "$(git -C "$p" ls-files -s scripts/check_secrets.sh | awk '{print $1}')" = 100644
 m="$tmp/ci-mode644.co"; git clone -q "$p" "$m" >/dev/null 2>&1
-check "a 100644 scanner is materialized without +x in a fresh checkout" test ! -x "$m/scripts/check_secrets.sh"
-# Run the workflow's own HEAD-scan command (the -x guard falls back to bash here).
-check "the workflow's HEAD scan runs a 100644 scanner via its bash fallback" \
+# A 100644 blob yields a non-executable working file only on a POSIX filesystem;
+# Git Bash's `test -x` does not reflect the git mode on Windows, so assert the
+# materialized permission bit only off Windows. The tracked-mode fixture above is
+# the cross-platform guarantee, and the bash-fallback run below holds everywhere.
+if [[ $IS_WINDOWS -eq 0 ]]; then
+  check "a 100644 scanner is materialized without +x in a fresh checkout" test ! -x "$m/scripts/check_secrets.sh"
+else
+  echo "  skip a 100644 scanner is materialized without +x (Windows: Git Bash test -x does not reflect the git mode)"
+fi
+# Two complementary runs, both on every OS. First the bash fallback directly, so
+# the one interpreter the forge uses is proven to run a 100644 scanner even where
+# Git Bash's `test -x` reports the file executable and the workflow's `-x` guard
+# would take the direct branch. Then the workflow's exact `-x`-guarded command, so
+# whichever branch it selects per platform (the fallback on POSIX, the direct run
+# on Windows) is proven to succeed as the workflow would run it.
+check "the workflow's bash fallback runs a 100644 scanner (every OS)" \
+  bash -c "cd '$m' && bash ./scripts/check_secrets.sh --only HEAD"
+check "the workflow's -x-guarded HEAD scan runs a 100644 scanner (every OS)" \
   bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
 
 p="$tmp/scope"; new_project "$p"
@@ -971,11 +1002,20 @@ git -C "$p" reset --hard -q "${pinned}~1"
 git -C "$p" reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null
 git -C "$p" gc --prune=now >/dev/null 2>&1
 check "the pinned scanner commit survives gc because the forge ref holds it" git -C "$p" cat-file -e "${pinned}^{commit}"
+# Following a symlinked scanner to its target (an advanced vendored layout). The
+# committed link is a plain relative POSIX target staged as a 120000 blob
+# (stage_symlink), byte-identical on every OS, so these positive "following
+# succeeds" cases run on Windows too — the resolver reads the committed blob and
+# maps any '\' separator to '/'. The escape-refusal case below still proves a link
+# that truly leaves the repository is rejected. Partial commits (`commit -- path`)
+# re-record only the edited target, leaving the staged symlink untouched.
 p="$tmp/trust-link"; new_project "$p"
 mkdir -p "$p/vendor"; git -C "$p" mv scripts/check_secrets.sh vendor/check_secrets.sh
-ln -s ../vendor/check_secrets.sh "$p/scripts/check_secrets.sh"; git -C "$p" add -A; git -C "$p" commit -qm "scanner behind a link"
+stage_symlink "$p" scripts/check_secrets.sh ../vendor/check_secrets.sh
+git -C "$p" commit -qm "scanner behind a link"
 trust "$p" --yes HEAD >/dev/null
-printf '\n# change only in the link target\n' >> "$p/vendor/check_secrets.sh"; git -C "$p" commit -qam "edit target"
+printf '\n# change only in the link target\n' >> "$p/vendor/check_secrets.sh"
+git -C "$p" commit -qm "edit target" -- vendor/check_secrets.sh
 out="$(trust "$p" --yes HEAD)"
 check "a change confined to a symlink target shows in the pin diff" grep -q '+# change only in the link target' <<<"$out"
 git -C "$p" config --unset forge.trustedCommit
@@ -984,18 +1024,27 @@ check "the first pin prints the full scanner, following links" grep -q '# change
 
 p="$tmp/trust-dirlink"; new_project "$p"
 mkdir -p "$p/real/bin"; git -C "$p" mv scripts/check_secrets.sh real/bin/check_secrets.sh
-ln -s real/bin "$p/linkdir"; ln -s ../linkdir/check_secrets.sh "$p/scripts/check_secrets.sh"
-git -C "$p" add -A; git -C "$p" commit -qm "scanner behind a linked directory"
+stage_symlink "$p" linkdir real/bin
+stage_symlink "$p" scripts/check_secrets.sh ../linkdir/check_secrets.sh
+git -C "$p" commit -qm "scanner behind a linked directory"
 trust "$p" --yes HEAD >/dev/null
-printf '\n# edit behind a linked directory\n' >> "$p/real/bin/check_secrets.sh"; git -C "$p" commit -qam "edit"
+printf '\n# edit behind a linked directory\n' >> "$p/real/bin/check_secrets.sh"
+git -C "$p" commit -qm "edit" -- real/bin/check_secrets.sh
 out="$(trust "$p" --yes HEAD)"
 check "follows a link through a linked directory and shows the real change" grep -q '+# edit behind a linked directory' <<<"$out"
 
+# Escape through a linked directory: `up` points out of the repo and the scanner
+# links through it (../up/outside.sh). Both links are staged as 120000 blobs with
+# exact relative targets so a runtime `ln -s` cannot record `up` as an absolute
+# target that gets rejected before the chain is followed; the walk must reach the
+# `..` that leaves the repo and fail with the escape diagnostic specifically.
 p="$tmp/trust-dirlink-out"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null; good="$(git -C "$p" config forge.trustedCommit)"
-ln -s ../../.. "$p/up"; rm "$p/scripts/check_secrets.sh"; ln -s ../up/outside.sh "$p/scripts/check_secrets.sh"
-git -C "$p" add -A; git -C "$p" commit -qm "escape through a linked directory"
-rejects "refuses an escape through a linked directory" "outside the repository|not tracked" trust "$p" --yes HEAD
+stage_symlink "$p" up ../../..
+rm -f "$p/scripts/check_secrets.sh"
+stage_symlink "$p" scripts/check_secrets.sh ../up/outside.sh
+git -C "$p" commit -qm "escape through a linked directory"
+rejects "refuses an escape through a linked directory" "outside the repository" trust "$p" --yes HEAD
 check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
 # The scanner's tracked mode must be recorded as 100644 deterministically (not by
@@ -1005,7 +1054,9 @@ check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge
 # +x) the same 100644 scanner is accepted.
 p="$tmp/trust-mode"; new_project "$p"
 git -C "$p" update-index --chmod=-x scripts/check_secrets.sh
-git -C "$p" commit -qm "scanner recorded as 100644"
+# --allow-empty: same Windows no-op as the ci-mode644 case above (git records no
+# +x, so the --chmod stages nothing and a plain commit would abort under set -e).
+git -C "$p" commit -q --allow-empty -m "scanner recorded as 100644"
 git -C "$p" config core.fileMode true
 rejects "refuses a 100644 scanner when core.fileMode is true" "tracked executable" trust "$p" --yes HEAD
 git -C "$p" config core.fileMode false
@@ -1118,23 +1169,38 @@ check "the secret-bearing branch never reached the remote (crlf clone)" no_remot
 p="$tmp/symlink-scanner"; new_project "$p"
 mkdir -p "$p/real"
 git -C "$p" mv scripts/check_secrets.sh real/check_secrets.sh
-ln -s ../real/check_secrets.sh "$p/scripts/check_secrets.sh"
-git -C "$p" add -A; git -C "$p" commit -qm "scanner as a versioned symlink"
+# Stage the link as a 120000 blob with an exact relative target (not a runtime
+# `ln -s`, which on Git-for-Windows can record a target the gate reads as leaving
+# the repo): the gate's temp checkout then materializes a relative symlink that
+# resolves inside the worktree on every OS, so the hook runs the real scanner.
+stage_symlink "$p" scripts/check_secrets.sh ../real/check_secrets.sh
+git -C "$p" commit -qm "scanner as a versioned symlink"
 check "the scanner is committed as a symlink" test "$(git -C "$p" ls-tree HEAD -- scripts/check_secrets.sh | awk '{print $1}')" = 120000
-bootstrap_push "$p" main
-git -C "$p" checkout -q -b feature
-printf '\n# a clean change\n' >> "$p/AGENTS.md"
-git -C "$p" add -A; git -C "$p" commit -qm "a clean change over the symlinked scanner"
-check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
-# A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
-# git could skip the hook. Push a synthetic secret on a fresh branch and require
-# that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
-# remote.
-git -C "$p" checkout -q -b feature-leak
-printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
-git -C "$p" add -A; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
-rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
-check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+# Bootstrap-push through the real hook, capturing its status so a failure does not
+# abort the whole suite under set -e: if Git Bash ever fails to materialize the
+# versioned link or to run the resolved scanner, that is recorded as a FAIL (with
+# the hook diagnostic) and only the dependent checks below are skipped. On POSIX
+# the push succeeds and every check runs as before.
+bs_status=0
+bs_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || bs_status=$?
+if [[ $bs_status -eq 0 ]]; then
+  git -C "$p" config forge.trustedCommit "$(git -C "$p" rev-parse main)"
+  git -C "$p" checkout -q -b feature
+  printf '\n# a clean change\n' >> "$p/AGENTS.md"
+  git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a clean change over the symlinked scanner"
+  check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
+  # A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
+  # git could skip the hook. Push a synthetic secret on a fresh branch and require
+  # that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
+  # remote.
+  git -C "$p" checkout -q -b feature-leak
+  printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+  git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
+  rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+  check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+else
+  fail "bootstrap-push resolves and runs a versioned-symlink scanner" "$(tail -n 3 <<<"$bs_out")"
+fi
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null
@@ -1194,8 +1260,12 @@ for kind in absolute escaping; do
   trust "$p" --yes HEAD >/dev/null
   good="$(git -C "$p" config forge.trustedCommit)"
   if [[ $kind == absolute ]]; then target="$tmp/elsewhere-scanner.sh"; else target="../../../outside.sh"; fi
-  rm "$p/scripts/check_secrets.sh"; ln -s "$target" "$p/scripts/check_secrets.sh"
-  git -C "$p" add -A; git -C "$p" commit -qm "scanner links outside ($kind)"
+  # Stage the escaping link as a 120000 blob with the exact target (not a runtime
+  # `ln -s`, which under winsymlinks:nativestrict can refuse a dangling link and
+  # abort the suite under set -e before the resolver's rejection is ever checked).
+  rm -f "$p/scripts/check_secrets.sh"
+  stage_symlink "$p" scripts/check_secrets.sh "$target"
+  git -C "$p" commit -qm "scanner links outside ($kind)"
   rejects "refuses a scanner link that leaves the repository ($kind)" "links outside the repository" trust "$p" --yes HEAD
   check "the existing pin is untouched ($kind)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 done
