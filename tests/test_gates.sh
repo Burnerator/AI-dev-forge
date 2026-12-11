@@ -1176,20 +1176,31 @@ git -C "$p" mv scripts/check_secrets.sh real/check_secrets.sh
 stage_symlink "$p" scripts/check_secrets.sh ../real/check_secrets.sh
 git -C "$p" commit -qm "scanner as a versioned symlink"
 check "the scanner is committed as a symlink" test "$(git -C "$p" ls-tree HEAD -- scripts/check_secrets.sh | awk '{print $1}')" = 120000
-bootstrap_push "$p" main
-git -C "$p" checkout -q -b feature
-printf '\n# a clean change\n' >> "$p/AGENTS.md"
-git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a clean change over the symlinked scanner"
-check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
-# A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
-# git could skip the hook. Push a synthetic secret on a fresh branch and require
-# that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
-# remote.
-git -C "$p" checkout -q -b feature-leak
-printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
-git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
-rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
-check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+# Bootstrap-push through the real hook, capturing its status so a failure does not
+# abort the whole suite under set -e: if Git Bash ever fails to materialize the
+# versioned link or to run the resolved scanner, that is recorded as a FAIL (with
+# the hook diagnostic) and only the dependent checks below are skipped. On POSIX
+# the push succeeds and every check runs as before.
+bs_status=0
+bs_out="$(FORGE_BOOTSTRAP=1 git -C "$p" push origin main 2>&1)" || bs_status=$?
+if [[ $bs_status -eq 0 ]]; then
+  git -C "$p" config forge.trustedCommit "$(git -C "$p" rev-parse main)"
+  git -C "$p" checkout -q -b feature
+  printf '\n# a clean change\n' >> "$p/AGENTS.md"
+  git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a clean change over the symlinked scanner"
+  check "push runs the scanner through a versioned symlink" git -C "$p" push -q origin feature
+  # A clean push (and the 120000 mode check) does not prove the LINKED scanner runs:
+  # git could skip the hook. Push a synthetic secret on a fresh branch and require
+  # that the scanner resolved THROUGH the symlink rejects it and nothing reaches the
+  # remote.
+  git -C "$p" checkout -q -b feature-leak
+  printf '\ntoken = "%s"\n' "$(fake_token)" >> "$p/AGENTS.md"
+  git -C "$p" add AGENTS.md; git -C "$p" commit -qm "a synthetic secret over the symlinked scanner"
+  rejects "the symlinked scanner runs and rejects a synthetic secret" "$LEAK" git -C "$p" push origin feature-leak
+  check "the secret-bearing branch never reached the remote (symlink scanner)" no_remote_ref "$p.remote.git" refs/heads/feature-leak
+else
+  fail "bootstrap-push resolves and runs a versioned-symlink scanner" "$(tail -n 3 <<<"$bs_out")"
+fi
 
 p="$tmp/trust-binary"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null
