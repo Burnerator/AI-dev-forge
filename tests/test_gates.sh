@@ -392,9 +392,18 @@ if [[ $IS_WINDOWS -eq 0 ]]; then
 else
   echo "  skip a 100644 scanner is materialized without +x (Windows: Git Bash test -x does not reflect the git mode)"
 fi
-# Run the workflow's own HEAD-scan command (the -x guard falls back to bash here).
-check "the workflow's HEAD scan runs a 100644 scanner via its bash fallback" \
-  bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
+# The bash fallback itself must run a 100644 scanner on every OS: exercise it
+# directly (Git Bash's `test -x` can report a 100644 file as executable, so the
+# workflow's `-x` guard would take the direct branch on Windows and never reach
+# the fallback). Then replay the workflow's exact `-x` guard only off Windows,
+# where a 100644 file is genuinely non-executable so the guard selects the
+# fallback branch it is meant to prove.
+check "the workflow's bash fallback runs a 100644 scanner (every OS)" \
+  bash -c "cd '$m' && bash ./scripts/check_secrets.sh --only HEAD"
+if [[ $IS_WINDOWS -eq 0 ]]; then
+  check "the workflow's -x guard selects the bash fallback for a 100644 scanner" \
+    bash -c "cd '$m' && if [ -x ./scripts/check_secrets.sh ]; then ./scripts/check_secrets.sh --only HEAD; else bash ./scripts/check_secrets.sh --only HEAD; fi"
+fi
 
 p="$tmp/scope"; new_project "$p"
 git -C "$p" switch -qc unrelated
@@ -1026,11 +1035,18 @@ git -C "$p" commit -qm "edit" -- real/bin/check_secrets.sh
 out="$(trust "$p" --yes HEAD)"
 check "follows a link through a linked directory and shows the real change" grep -q '+# edit behind a linked directory' <<<"$out"
 
+# Escape through a linked directory: `up` points out of the repo and the scanner
+# links through it (../up/outside.sh). Both links are staged as 120000 blobs with
+# exact relative targets so a runtime `ln -s` cannot record `up` as an absolute
+# target that gets rejected before the chain is followed; the walk must reach the
+# `..` that leaves the repo and fail with the escape diagnostic specifically.
 p="$tmp/trust-dirlink-out"; new_project "$p"
 trust "$p" --yes HEAD >/dev/null; good="$(git -C "$p" config forge.trustedCommit)"
-ln -s ../../.. "$p/up"; rm "$p/scripts/check_secrets.sh"; ln -s ../up/outside.sh "$p/scripts/check_secrets.sh"
-git -C "$p" add -A; git -C "$p" commit -qm "escape through a linked directory"
-rejects "refuses an escape through a linked directory" "outside the repository|not tracked" trust "$p" --yes HEAD
+stage_symlink "$p" up ../../..
+rm -f "$p/scripts/check_secrets.sh"
+stage_symlink "$p" scripts/check_secrets.sh ../up/outside.sh
+git -C "$p" commit -qm "escape through a linked directory"
+rejects "refuses an escape through a linked directory" "outside the repository" trust "$p" --yes HEAD
 check "the pin is untouched (directory escape)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 
 # The scanner's tracked mode must be recorded as 100644 deterministically (not by
