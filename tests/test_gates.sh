@@ -1251,8 +1251,12 @@ for kind in absolute escaping; do
   trust "$p" --yes HEAD >/dev/null
   good="$(git -C "$p" config forge.trustedCommit)"
   if [[ $kind == absolute ]]; then target="$tmp/elsewhere-scanner.sh"; else target="../../../outside.sh"; fi
-  rm "$p/scripts/check_secrets.sh"; ln -s "$target" "$p/scripts/check_secrets.sh"
-  git -C "$p" add -A; git -C "$p" commit -qm "scanner links outside ($kind)"
+  # Stage the escaping link as a 120000 blob with the exact target (not a runtime
+  # `ln -s`, which under winsymlinks:nativestrict can refuse a dangling link and
+  # abort the suite under set -e before the resolver's rejection is ever checked).
+  rm -f "$p/scripts/check_secrets.sh"
+  stage_symlink "$p" scripts/check_secrets.sh "$target"
+  git -C "$p" commit -qm "scanner links outside ($kind)"
   rejects "refuses a scanner link that leaves the repository ($kind)" "links outside the repository" trust "$p" --yes HEAD
   check "the existing pin is untouched ($kind)" test "$(git -C "$p" config forge.trustedCommit)" = "$good"
 done
